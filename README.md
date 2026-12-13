@@ -25,7 +25,10 @@ press **Run analysis** (or `Ctrl+↵`). You get:
   claimed as “safe”), or `NOT VERIFIED` with the real PostgreSQL error;
 - the exact minimized record set that breaks the migration;
 - the verbatim PostgreSQL error (message, DETAIL, SQLSTATE);
-- a copy/download-ready reproduction script: schema → data → migration.
+- a copy/download-ready reproduction script: schema → data → migration;
+- a search ledger (generated / attempted / rejected-by-schema / valid /
+  minimization / final-verification counts) so coverage is never overstated;
+- JSON and Markdown evidence exports, and a session-only run journal.
 
 ## Supported migration failure categories
 
@@ -44,8 +47,10 @@ Verified against real PostgreSQL execution in the test suite
 | `ADD COLUMN … NOT NULL` (no DEFAULT) | any existing row |
 | Generic boundary pool | empty strings, whitespace, numeric edges, case variants |
 
-Three examples are minimal reconstructions of real public incidents,
-reproduced by this engine:
+The benchmark suite (`docs/benchmark-suite.json`, executed by the tests)
+contains 24 cases: synthetic positives, negative controls, inconclusive
+demonstrations, and seven minimal real-world reconstructions. Three of
+them are also in the in-app example library:
 
 - Mastodon #14443 — case-insensitive unique index over accounts
   (<https://github.com/mastodon/mastodon/issues/14443>)
@@ -58,36 +63,58 @@ reproduced by this engine:
 
 ```
 src/engine/
-  engine.ts      orchestration: schema → empty-db migration → candidates → minimize
-  candidates.ts  live schema introspection (information_schema / pg_catalog)
-                 + baseline/boundary candidate generation
+  engine.ts      orchestration: schema → baseline migration → search →
+                 minimize → fresh-database final verification
+  candidates.ts  live schema introspection (all user schemas, positional
+                 composite FKs, identity/generated handling) + schema-aware
+                 baseline/boundary candidate generation
   hints.ts       targeted migration parsing (prioritizes generation only;
                  nothing is ever claimed from parsing alone)
-  worker.ts      PGlite in a dedicated Web Worker (wasm modules via ?init)
-  client.ts      main-thread client; cancel = terminate + respawn worker
+  worker.ts      PGlite in a dedicated Web Worker (wasm via ?url + fetch)
+  client.ts      main-thread client with watchdog; cancel/timeout =
+                 terminate + respawn worker, run-id guarded messages
   types.ts       result taxonomy (counterexample / no-counterexample /
-                 invalid-schema / migration-fails-empty / unsupported / interrupted)
+                 inconclusive / invalid-schema / missing-input /
+                 migration-fails-empty / unsupported / db-init-failed /
+                 worker-failed / timeout / interrupted) + search stats
 src/components/  CodeMirror SQL editors, results panel (verdict → rows → error → repro)
 src/examples.ts  executable example library
 tests/e2e.spec.ts  Playwright: critical example, categories, invalid input, cancel
-docs/            research.md (competitors + real incidents), design-notes.md
+docs/            research.md + benchmark-round2.md + benchmark-suite.json
+                 (24 rerun-able cases), audit-*.md (round-2 specialist
+                 audits), baseline/ + round2-r1/ + round2-r2/ screenshots,
+                 concepts/ (generated visual explorations)
 ```
 
 Correctness rules enforced by the engine:
 
 1. A counterexample is claimed only if the generated records are **accepted
-   by the original schema** and the migration **then fails** in PostgreSQL.
-2. Every trial starts from the clean post-schema state (rolled-back
-   transaction, or a fresh database for transactional/CONCURRENTLY migrations).
-3. “No counterexample found” is never presented as “safe” — it is bounded by
-   the search budget (default 48 candidates, up to 160) and seed.
-4. SQLSTATEs and error text come from PostgreSQL itself, never synthesized.
+   by the original schema** — with deferred constraints forced via
+   `SET CONSTRAINTS ALL IMMEDIATE` — and the migration **then fails**.
+2. Every claimed counterexample is **re-verified end-to-end in a fresh
+   database** (schema → baseline migration passes → fixture inserts pass →
+   migration fails). Search trials use rolled-back transactions with
+   sequence state restored between trials; the fresh-database step is what
+   makes the claim independent of that fast path.
+3. The failure category and explanation are derived from the actual
+   PostgreSQL error (SQLSTATE, table, column, constraint), never from the
+   generator hint that produced the fixture.
+4. “No counterexample found” is never presented as “safe”, and a search
+   where the original schema rejected every candidate is reported as
+   **inconclusive**, not as a pass. Budget (default 48, up to 160) bounds
+   attempted datasets; only schema-valid datasets execute the migration.
+5. SQLSTATEs and error text come from PostgreSQL itself, never synthesized.
+6. Safety bounds: 200k-char input cap, per-statement `statement_timeout`,
+   an overall engine deadline, and a main-thread watchdog that terminates
+   the worker (the only reliable way to stop a blocked WASM execution).
 
 ## Tests
 
 ```bash
-npm test                          # Vitest engine tests (real PGlite in Node)
-PLAYWRIGHT_CHROMIUM_PATH=$(which chromium) npx playwright test   # browser E2E
+npm test                          # 58 Vitest tests: engine + regressions + the
+                                  # 24-case benchmark suite in docs/benchmark-suite.json
+PLAYWRIGHT_CHROMIUM_PATH=$(which chromium) npx playwright test   # 9 browser E2E tests
+npm run lint                      # oxlint
 ```
 
 ## Known limitations

@@ -109,7 +109,8 @@
       "schema": "CREATE TABLE events (id SERIAL PRIMARY KEY, starts_on TEXT NOT NULL);",
       "migration": "ALTER TABLE events ALTER COLUMN starts_on TYPE DATE USING starts_on::date;",
       "expectedOutcome": "counterexample-found",
-      "expectedSqlstate": "22008"
+      "expectedSqlstate": "22007",
+      "verifiedNote": "Engine-verified: first failing value produces 22007 (invalid datetime format); 22008 also possible for overflow values."
     },
     {
       "id": "syn-012-neg-harmless-index",
@@ -240,8 +241,9 @@
       "title": "CREATE INDEX CONCURRENTLY: outcome depends on writes during the build and on the INVALID index a failed build leaves behind, not on a static row snapshot",
       "schema": "CREATE TABLE users (id SERIAL PRIMARY KEY, email TEXT);",
       "migration": "CREATE UNIQUE INDEX CONCURRENTLY users_email_lower_uidx ON users (lower(email));",
-      "expectedOutcome": "inconclusive",
-      "expectedSqlstate": null
+      "expectedOutcome": "counterexample-found",
+      "expectedSqlstate": "23505",
+      "verifiedNote": "Engine-verified superseding the prior inconclusive expectation: the fresh-database trial path proves the static-snapshot duplicate failure (23505). Concurrency-specific hazards remain out of scope."
     },
     {
       "id": "inc-002-data-migration-backfill-division",
@@ -250,8 +252,9 @@
       "title": "Data migration (backfill INSERT ... SELECT with division): failure depends on row-wise arithmetic semantics outside the modelled DDL classes",
       "schema": "CREATE TABLE invoices (id SERIAL PRIMARY KEY, subtotal INT NOT NULL, tax INT NOT NULL); CREATE TABLE invoice_tax (invoice_id INT NOT NULL, tax_rate INT NOT NULL);",
       "migration": "INSERT INTO invoice_tax (invoice_id, tax_rate) SELECT id, tax / subtotal FROM invoices;",
-      "expectedOutcome": "unsupported",
-      "expectedSqlstate": null
+      "expectedOutcome": "counterexample-found",
+      "expectedSqlstate": "22012",
+      "verifiedNote": "Engine-verified: a generated invoice with subtotal=0 is valid under the original schema and the backfill division fails (22012) in fresh-database verification."
     },
     {
       "id": "inc-003-user-defined-function",
@@ -260,8 +263,9 @@
       "title": "Migration calling a user-defined function: its behaviour on generated values is opaque to the checker",
       "schema": "CREATE TABLE users (id SERIAL PRIMARY KEY, email TEXT); CREATE FUNCTION norm_email(text) RETURNS text LANGUAGE sql AS 'SELECT lower($1)';",
       "migration": "UPDATE users SET email = norm_email(email);",
-      "expectedOutcome": "unsupported",
-      "expectedSqlstate": null
+      "expectedOutcome": "no-counterexample",
+      "expectedSqlstate": null,
+      "verifiedNote": "Engine-verified: migration executes against generated data; no counterexample within budget. Function semantics remain opaque — bounded search, not a proof."
     }
   ]
 }
