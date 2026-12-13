@@ -58,7 +58,12 @@ function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
 const factory: DbFactory = async (): Promise<DbAdapter> => {
   const assets = await loadAssets();
   const db = new PGlite(assets);
-  await withTimeout(db.waitReady, 60_000, 'PostgreSQL startup');
+  try {
+    await withTimeout(db.waitReady, 60_000, 'PostgreSQL startup');
+  } catch (err) {
+    await db.close().catch(() => undefined);
+    throw err;
+  }
   return {
     exec: async (sql: string) => {
       await db.exec(sql);

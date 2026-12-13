@@ -44,7 +44,7 @@ describe('MigrationWitness engine — verified counterexamples', () => {
     );
     expect(r.outcome).toBe('counterexample-found');
     expect(r.counterexample?.migrationError.code).toBe('23502');
-    expect(r.counterexample?.statements.join(' ')).toContain('NULL');
+    expect(r.counterexample?.rows[0].values.name).toBeNull();
   }, 60000);
 
   it('plain UNIQUE with duplicates', async () => {
@@ -71,7 +71,7 @@ describe('MigrationWitness engine — verified counterexamples', () => {
       `ALTER TABLE products ALTER COLUMN sku TYPE VARCHAR(10);`,
     );
     expect(r.outcome).toBe('counterexample-found');
-    expect(r.counterexample?.rows[0].values.sku.length).toBeGreaterThan(10);
+    expect(String(r.counterexample?.rows[0].values.sku ?? '').length).toBeGreaterThan(10);
   }, 60000);
 
   it('CHECK constraint (balance >= 0)', async () => {
@@ -139,7 +139,7 @@ describe('real-world reconstructions (minimal schemas; engine generates the data
     );
     expect(r.outcome).toBe('counterexample-found');
     expect(r.counterexample?.migrationError.code).toBe('22001');
-    const len = Number(r.counterexample?.rows[0].values.title.length ?? 0);
+    const len = String(r.counterexample?.rows[0].values.title ?? '').length;
     expect(len).toBeGreaterThan(255);
   }, 60000);
 

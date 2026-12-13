@@ -18,7 +18,13 @@ export interface ColumnMeta {
 
 export interface TableMeta {
   name: string;
+  schema: string;
   columns: ColumnMeta[];
+}
+
+/** Qualified display name used in INSERTs and rows ("app.users" outside public). */
+export function qualifiedName(t: TableMeta): string {
+  return t.schema && t.schema !== 'public' ? `${t.schema}.${t.name}` : t.name;
 }
 
 export interface FkMeta {
@@ -28,35 +34,49 @@ export interface FkMeta {
   refColumn: string;
 }
 
+/** A (possibly composite) foreign key with positional column pairing. */
+export interface FkGroup {
+  table: string;
+  refTable: string;
+  pairs: { column: string; refColumn: string }[];
+}
+
 export interface SchemaMeta {
   tables: TableMeta[];
   fks: FkMeta[];
+  fkGroups: FkGroup[];
   enumValues: Record<string, string[]>;
+  /** "table.column" keys for GENERATED ALWAYS identity columns. */
+  identityAlways: string[];
 }
+
+const SYSTEM_SCHEMAS = new Set(['pg_catalog', 'information_schema', 'pg_toast']);
 
 export async function introspect(db: DbAdapter): Promise<SchemaMeta> {
   const tables: TableMeta[] = [];
-  const tableRows = await db.query<{ table_name: string }>(
-    `SELECT table_name FROM information_schema.tables
-     WHERE table_schema = 'public' AND table_type = 'BASE TABLE'
-     ORDER BY table_name`,
+  const tableRows = await db.query<{ table_name: string; table_schema: string }>(
+    `SELECT table_name, table_schema FROM information_schema.tables
+     WHERE table_type = 'BASE TABLE'
+       AND table_schema NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+     ORDER BY table_schema, table_name`,
   );
   const colRows = await db.query<Record<string, unknown>>(
-    `SELECT table_name, column_name, data_type, udt_name,
+    `SELECT table_name, table_schema, column_name, data_type, udt_name,
             character_maximum_length, numeric_precision, numeric_scale,
             is_nullable, column_default, is_identity, is_generated
      FROM information_schema.columns
-     WHERE table_schema = 'public'
-     ORDER BY table_name, ordinal_position`,
+     WHERE table_schema NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+     ORDER BY table_schema, table_name, ordinal_position`,
   );
   const byTable = new Map<string, TableMeta>();
   for (const t of tableRows) {
-    const tm: TableMeta = { name: t.table_name, columns: [] };
-    byTable.set(t.table_name, tm);
+    if (SYSTEM_SCHEMAS.has(t.table_schema)) continue;
+    const tm: TableMeta = { name: t.table_name, schema: t.table_schema, columns: [] };
+    byTable.set(`${t.table_schema}\u0000${t.table_name}`, tm);
     tables.push(tm);
   }
   for (const r of colRows) {
-    const tm = byTable.get(String(r.table_name));
+    const tm = byTable.get(`${String(r.table_schema)}\u0000${String(r.table_name)}`);
     if (!tm) continue;
     const def = r.column_default ? String(r.column_default) : null;
     tm.columns.push({
@@ -74,23 +94,57 @@ export async function introspect(db: DbAdapter): Promise<SchemaMeta> {
     });
   }
 
+  // Positional pairing via unnest(...) WITH ORDINALITY: conkey[i] pairs
+  // with confkey[i]. The previous ANY()×ANY() cross-join fabricated
+  // incorrect pairs for composite foreign keys.
+  const qual = (schema: string, name: string) =>
+    schema && schema !== 'public' ? `${schema}.${name}` : name;
   const fkRows = await db.query<Record<string, unknown>>(
-    `SELECT cl.relname AS table_name, a.attname AS column_name,
+    `SELECT con.oid AS con_oid, ns.nspname AS table_schema, cl.relname AS table_name,
+            a.attname AS column_name, rns.nspname AS ref_schema,
             cf.relname AS ref_table, af.attname AS ref_column
      FROM pg_constraint con
      JOIN pg_class cl ON cl.oid = con.conrelid
+     JOIN pg_namespace ns ON ns.oid = cl.relnamespace
      JOIN pg_class cf ON cf.oid = con.confrelid
-     JOIN pg_attribute a ON a.attrelid = cl.oid AND a.attnum = ANY (con.conkey)
-     JOIN pg_attribute af ON af.attrelid = cf.oid AND af.attnum = ANY (con.confkey)
-     WHERE con.contype = 'f' AND cl.relnamespace = 'public'::regnamespace`,
+     JOIN pg_namespace rns ON rns.oid = cf.relnamespace
+     JOIN LATERAL unnest(con.conkey, con.confkey) WITH ORDINALITY AS u(fk_attnum, ref_attnum, ord) ON true
+     JOIN pg_attribute a ON a.attrelid = cl.oid AND a.attnum = u.fk_attnum
+     JOIN pg_attribute af ON af.attrelid = cf.oid AND af.attnum = u.ref_attnum
+     WHERE con.contype = 'f'
+       AND ns.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+     ORDER BY con.oid, u.ord`,
   ).catch(() => [] as Record<string, unknown>[]);
 
-  const fks: FkMeta[] = fkRows.map((r) => ({
-    table: String(r.table_name),
-    column: String(r.column_name),
-    refTable: String(r.ref_table),
-    refColumn: String(r.ref_column),
-  }));
+  const fks: FkMeta[] = [];
+  const fkGroups: FkGroup[] = [];
+  const groupByOid = new Map<string, FkGroup>();
+  for (const r of fkRows) {
+    const table = qual(String(r.table_schema), String(r.table_name));
+    const refTable = qual(String(r.ref_schema), String(r.ref_table));
+    const pair = { column: String(r.column_name), refColumn: String(r.ref_column) };
+    fks.push({ table, ...pair, refTable });
+    const key = String(r.con_oid);
+    let g = groupByOid.get(key);
+    if (!g) {
+      g = { table, refTable, pairs: [] };
+      groupByOid.set(key, g);
+      fkGroups.push(g);
+    }
+    g.pairs.push(pair);
+  }
+
+  const identityAlways: string[] = [];
+  const iaRows = await db.query<{ table_schema: string; table_name: string; column_name: string }>(
+    `SELECT ns.nspname AS table_schema, cl.relname AS table_name, a.attname AS column_name
+     FROM pg_attribute a
+     JOIN pg_class cl ON cl.oid = a.attrelid
+     JOIN pg_namespace ns ON ns.oid = cl.relnamespace
+     WHERE a.attidentity = 'a' AND cl.relkind IN ('r', 'p')`,
+  ).catch(() => [] as { table_schema: string; table_name: string; column_name: string }[]);
+  for (const r of iaRows) {
+    identityAlways.push(`${qual(r.table_schema, r.table_name)}\u0000${r.column_name}`);
+  }
 
   const enumValues: Record<string, string[]> = {};
   const enumRows = await db.query<{ udt_name: string; enum_label: string }>(
@@ -102,7 +156,7 @@ export async function introspect(db: DbAdapter): Promise<SchemaMeta> {
     (enumValues[r.udt_name] ??= []).push(r.enum_label);
   }
 
-  return { tables, fks, enumValues };
+  return { tables, fks, fkGroups, enumValues, identityAlways };
 }
 
 export interface CandidateRow {
@@ -134,21 +188,43 @@ export class CandidateGenerator {
   }
 
   private table(name: string): TableMeta | undefined {
-    return this.meta.tables.find((t) => t.name === name);
+    // Exact (possibly qualified), then bare-name fallback for hints that
+    // captured only the table part of a schema-qualified reference.
+    return (
+      this.meta.tables.find((t) => qualifiedName(t) === name) ??
+      this.meta.tables.find((t) => t.name === name) ??
+      this.meta.tables.find((t) => t.name === name.split('.').pop())
+    );
+  }
+
+  private fitText(s: string, col: ColumnMeta): string {
+    if (col.charMaxLen !== null && s.length > col.charMaxLen) return s.slice(0, col.charMaxLen);
+    return s;
   }
 
   private filler(col: ColumnMeta, n: number): SqlValue {
     const name = col.name.toLowerCase();
     if (this.meta.enumValues[col.udtName]?.length) return this.meta.enumValues[col.udtName][0];
     if (TEXT_TYPES.has(col.dataType) || TEXT_TYPES.has(col.udtName)) {
-      if (name.includes('email')) return `user${n}@example.com`;
-      if (name.includes('url')) return `https://example.com/${n}`;
       if (col.udtName === 'uuid' || name === 'id' || name.endsWith('_uuid')) return this.uuid(n);
-      return `valid-value-${n}`;
+      if (name.includes('email')) return this.fitText(`user${n}@example.com`, col);
+      if (name.includes('url')) return this.fitText(`https://example.com/${n}`, col);
+      return this.fitText(`valid-value-${n}`, col);
     }
     if (col.udtName === 'uuid') return this.uuid(n);
-    if (INT_TYPES.has(col.dataType) || INT_TYPES.has(col.udtName)) return 100 + n;
-    if (col.dataType === 'numeric' || col.udtName === 'numeric' || col.dataType === 'decimal') return 42.5;
+    if (INT_TYPES.has(col.dataType) || INT_TYPES.has(col.udtName)) {
+      if (col.udtName === 'int2' || col.dataType === 'smallint') return 100 + (n % 30000);
+      return 100 + n;
+    }
+    if (col.dataType === 'numeric' || col.udtName === 'numeric' || col.dataType === 'decimal') {
+      if (col.numPrecision !== null) {
+        const scale = col.numScale ?? 0;
+        const intDigits = Math.max(1, col.numPrecision - scale);
+        const v = Number(`${'9'.repeat(Math.min(intDigits, 4))}${scale > 0 ? '.5' : ''}`);
+        return Number.isFinite(v) ? v : 42.5;
+      }
+      return 42.5;
+    }
     if (col.dataType === 'double precision' || col.dataType === 'real') return 42.5;
     if (col.dataType === 'boolean') return true;
     if (col.dataType === 'date') return '2024-06-15';
@@ -156,7 +232,7 @@ export class CandidateGenerator {
     if (col.dataType === 'json' || col.dataType === 'jsonb' || col.udtName === 'jsonb' || col.udtName === 'json') return '{}';
     if (col.dataType === 'bytea') return '\\x00';
     if (col.dataType === 'ARRAY') return '{}';
-    return `valid-value-${n}`;
+    return this.fitText(`valid-value-${n}`, col);
   }
 
   private uuid(n: number): string {
@@ -178,32 +254,66 @@ export class CandidateGenerator {
     );
   }
 
+  private isIdentityAlways(table: TableMeta, col: ColumnMeta): boolean {
+    return this.meta.identityAlways.includes(`${qualifiedName(table)}\u0000${col.name}`);
+  }
+
+  private hasLiteralDefault(col: ColumnMeta): boolean {
+    if (!col.defaultExpr) return false;
+    const d = col.defaultExpr.trim();
+    return (
+      /^'([^']|'')*'(::[\w ]+)?$/.test(d) ||
+      /^-?\d+(\.\d+)?(::[\w ]+)?$/.test(d) ||
+      /^(true|false|null)(::[\w ]+)?$/i.test(d)
+    );
+  }
+
   /** Baseline valid row for a table; optionally override specific columns. */
   baseline(tableName: string, counter: number, overrides: Record<string, SqlValue> = {}): CandidateRow {
     const table = this.table(tableName);
     if (!table) return { table: tableName, values: overrides };
+    const qname = qualifiedName(table);
     const values: Record<string, SqlValue> = {};
     for (const col of this.settableCols(table)) {
-      if (this.isAutoValue(col) && !(col.name in overrides)) continue;
-      if (col.name in overrides) values[col.name] = overrides[col.name];
-      else values[col.name] = this.filler(col, counter);
+      // GENERATED ALWAYS identity rejects explicit values (428C9) — never set it.
+      if (this.isIdentityAlways(table, col)) continue;
+      if (col.name in overrides) {
+        values[col.name] = overrides[col.name];
+        continue;
+      }
+      if (this.isAutoValue(col)) continue;
+      // Prefer the column's own literal default over invented filler:
+      // omitting the column lets PostgreSQL apply it.
+      if (this.hasLiteralDefault(col)) continue;
+      values[col.name] = this.filler(col, counter);
     }
-    return { table: tableName, values };
+    return { table: qname, values };
   }
 
-  /** Parent rows needed so baseline rows satisfy ORIGINAL foreign keys. */
+  /** Parent rows needed so baseline rows satisfy ORIGINAL foreign keys (grouped, positional). */
   private parentsFor(row: CandidateRow, depth: number, seen: Set<string>): CandidateRow[] {
     if (depth > 2) return [];
     const out: CandidateRow[] = [];
-    for (const fk of this.meta.fks.filter((f) => f.table === row.table)) {
-      const v = row.values[fk.column];
-      if (v === undefined || v === null) continue;
-      const key = `${fk.refTable}.${fk.refColumn}=${String(v)}`;
+    for (const g of this.meta.fkGroups) {
+      if (g.table !== row.table) continue;
+      const present = g.pairs.filter((p) => row.values[p.column] !== undefined && row.values[p.column] !== null);
+      if (present.length === 0) continue;
+      const key = `${g.refTable}(${g.pairs.map((p) => `${p.refColumn}=${String(row.values[p.column])}`).join(',')})`;
       if (seen.has(key)) continue;
       seen.add(key);
-      const parent = this.baseline(fk.refTable, Number(v) || this.counter + 1, { [fk.refColumn]: v });
+      const overrides: Record<string, SqlValue> = {};
+      let counterSeed = this.counter + 1;
+      for (const p of present) {
+        overrides[p.refColumn] = row.values[p.column];
+        const numeric = Number(row.values[p.column]);
+        if (Number.isFinite(numeric)) counterSeed = numeric;
+      }
+      const parent = this.baseline(g.refTable, counterSeed, overrides);
       out.push(...this.parentsFor(parent, depth + 1, seen), parent);
     }
+    // Self-referencing tables: the row itself may be its own parent —
+    // the depth/seen guards above keep this bounded; remaining cases are
+    // rejected by constraint checks and counted honestly.
     return out;
   }
 
@@ -231,7 +341,7 @@ export class CandidateGenerator {
     return out;
   }
 
-  generate(hints: MigrationHint[]): Candidate[] {
+  generate(hints: MigrationHint[], budget = 48): Candidate[] {
     const out: Candidate[] = [];
     const seen = new Set<string>();
     const add = (c: Candidate) => {
@@ -244,7 +354,7 @@ export class CandidateGenerator {
     const targetedTables = [...new Set(hints.map((h) => h.table))];
     const tablesToProbe = targetedTables.length
       ? targetedTables
-      : this.meta.tables.map((t) => t.name);
+      : this.meta.tables.map((t) => qualifiedName(t));
 
     // ---- Hint-directed candidates (tried first) ----
     for (const hint of hints) {
@@ -321,10 +431,12 @@ export class CandidateGenerator {
       if (hint.kind === 'varchar-narrow') {
         const col = hint.columns[0];
         const m = hint.detail?.match(/(\d+)/);
-        const n = m ? parseInt(m[1], 10) : 10;
+        // Bound generated length: an enormous declared length must not
+        // allocate an enormous string (hard cap 100k chars).
+        const n = Math.min(m ? parseInt(m[1], 10) : 10, 100_000);
         const row = this.baseline(hint.table, this.counter, { [col]: 'x'.repeat(n + 1) });
         add(this.make('varchar-narrow', hint.label, this.withParents(row)));
-        const row2 = this.baseline(hint.table, this.counter, { [col]: 'x'.repeat(Math.max(n * 4, n + 50)) });
+        const row2 = this.baseline(hint.table, this.counter, { [col]: 'x'.repeat(Math.min(100_000, Math.max(n * 4, n + 50))) });
         add(this.make('varchar-narrow', hint.label, this.withParents(row2)));
       }
 
@@ -362,6 +474,33 @@ export class CandidateGenerator {
           }
           void refTable;
         }
+      }
+
+      if (hint.kind === 'seed-condition') {
+        let conditions: { column: string; value: string | number }[] = [];
+        try {
+          conditions = JSON.parse(hint.detail ?? '[]') as { column: string; value: string | number }[];
+        } catch {
+          conditions = [];
+        }
+        const baseOverrides: Record<string, SqlValue> = {};
+        for (const c of conditions) baseOverrides[c.column] = c.value;
+        const textCols = table.columns.filter(
+          (c) => (TEXT_TYPES.has(c.dataType) || TEXT_TYPES.has(c.udtName)) && !(c.name in baseOverrides),
+        );
+        // Conditions satisfied + every other text column long: catches
+        // narrowing/overflow in the destination of INSERT ... SELECT.
+        const allLong: Record<string, SqlValue> = { ...baseOverrides };
+        for (const c of textCols) allLong[c.name] = 'x'.repeat(300);
+        const rAll = this.baseline(hint.table, this.counter, allLong);
+        add(this.make('seed-condition', hint.label, this.withParents(rAll)));
+        for (const c of textCols) {
+          const r = this.baseline(hint.table, this.counter, { ...baseOverrides, [c.name]: 'x'.repeat(300) });
+          add(this.make('seed-condition', hint.label, this.withParents(r)));
+        }
+        // Conditions alone (valid copied row) for other data-migration failures.
+        const rPlain = this.baseline(hint.table, this.counter, baseOverrides);
+        add(this.make('seed-condition', hint.label, this.withParents(rPlain)));
       }
 
       if (hint.kind === 'add-column-not-null') {
@@ -413,7 +552,7 @@ export class CandidateGenerator {
         // Whitespace-variant pair (TRIM expression indexes).
         const w1 = this.baseline(tableName, 43, { [col.name]: ` ${String(base)}` });
         const w2 = this.baseline(tableName, 44, { [col.name]: `${String(base)} ` });
-        void w1; void w2;
+        add(this.make('generic', `Whitespace-variant pair in ${tableName}.${col.name}`, this.withParentsMulti([w1, w2])));
       }
 
       // Orphan rows for ORIGINAL fk columns whose parents are absent (in case
@@ -423,9 +562,28 @@ export class CandidateGenerator {
         add(this.make('generic', `Orphan reference in ${tableName}.${fk.column}`, [row]));
       }
 
-      // Seeded randomized rows.
-      for (let i = 0; i < 3; i++) {
+      // Seeded randomized rows — count genuinely scales with budget, and
+      // rows are mutated (occasional NULL / empty string) for diversity
+      // while staying deterministic for a given seed.
+      const randomCount = 3 + Math.min(12, Math.floor(budget / 8));
+      for (let i = 0; i < randomCount; i++) {
         const row = this.baseline(tableName, 1000 + Math.floor(this.rng() * 100000));
+        const roll = this.rng();
+        if (roll < 0.2) {
+          const nullable = table.columns.filter((c) => c.nullable && !this.isAutoValue(c));
+          if (nullable.length) {
+            const c = nullable[Math.floor(this.rng() * nullable.length)];
+            row.values[c.name] = null;
+          }
+        } else if (roll < 0.35) {
+          const texts = table.columns.filter(
+            (c) => TEXT_TYPES.has(c.dataType) || TEXT_TYPES.has(c.udtName),
+          );
+          if (texts.length) {
+            const c = texts[Math.floor(this.rng() * texts.length)];
+            row.values[c.name] = '';
+          }
+        }
         add(this.make('generic', `Seeded random row in ${tableName}`, this.withParents(row)));
       }
     }
@@ -435,11 +593,12 @@ export class CandidateGenerator {
 
   private boundaryPool(col: ColumnMeta): SqlValue[] {
     if (TEXT_TYPES.has(col.dataType) || TEXT_TYPES.has(col.udtName)) {
-      const pool: SqlValue[] = ['', ' ', 'x'.repeat(300), 'not-a-number'];
-      if (col.charMaxLen) pool.unshift('x'.repeat(col.charMaxLen + 1));
+      const pool: SqlValue[] = ['', ' ', 'x'.repeat(300), 'not-a-number', 'héllo-wörld-✓'];
+      if (col.charMaxLen) pool.unshift('x'.repeat(Math.min(100_000, col.charMaxLen + 1)));
       return pool;
     }
     if (INT_TYPES.has(col.dataType) || INT_TYPES.has(col.udtName)) {
+      if (col.udtName === 'int2' || col.dataType === 'smallint') return [-1, 0, 32767, 32768];
       return [-1, 0, 2147483647, 2147483648, 9999999999];
     }
     if (col.dataType === 'numeric' || col.dataType === 'double precision' || col.dataType === 'real') {
@@ -450,23 +609,6 @@ export class CandidateGenerator {
     return [];
   }
 
-  /** Human labels for hint kinds, used in explanations. */
-  static describe(kind: Candidate['kind'], label: string): string {
-    const intro: Record<string, string> = {
-      'not-null': 'Existing rows can hold NULL in this column today, but the migration requires NOT NULL. The generated row is valid under the current schema and is rejected only after the migration runs.',
-      unique: 'The current schema allows duplicate values, but the migration makes them unique. The generated duplicates are valid today and collide under the new constraint.',
-      'unique-expr': 'The current schema treats these values as distinct, but the new expression index normalizes them (e.g. case or whitespace) and then sees a collision.',
-      'composite-unique': 'Each value is fine on its own today, but the combination repeats — and the new composite unique constraint forbids exactly that combination.',
-      'primary-key': 'The current schema allows these values to repeat, but the new PRIMARY KEY requires every combination to be unique and non-NULL.',
-      check: 'The current schema accepts this value, but the new CHECK constraint rejects it. The row below violates the proposed check while satisfying every existing constraint.',
-      'varchar-narrow': 'The current column is wide enough for this value, but the narrowed length truncates/rejects it.',
-      'type-change': 'The value is valid for the current column type, but cannot be converted to the proposed type.',
-      fk: 'This row references a parent that does not exist. The current schema allows it (no FK yet), but the new foreign key rejects it.',
-      'add-column-not-null': 'The migration adds a NOT NULL column without a DEFAULT. Any existing row makes that fail — it only succeeds on an empty table.',
-      generic: 'This record is valid under the current schema, but the migration fails when it exists. Note which column the PostgreSQL error points at.',
-    };
-    return `${intro[kind] ?? intro.generic}\n\nHint: ${label}`;
-  }
 }
 
 export { quoteIdent };

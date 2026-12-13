@@ -15,7 +15,8 @@ export type HintKind =
   | 'varchar-narrow'
   | 'fk'
   | 'add-column-not-null'
-  | 'primary-key';
+  | 'primary-key'
+  | 'seed-condition';
 
 export interface MigrationHint {
   kind: HintKind;
@@ -93,7 +94,9 @@ function columnsInExpr(expr: string): string[] {
   return out;
 }
 
-const IDENT = '"?([a-zA-Z_][a-zA-Z0-9_]*)"?';
+// Capture includes surrounding quotes when present, so normalizeIdent
+// can preserve case for quoted identifiers (PostgreSQL semantics).
+const IDENT = '("[a-zA-Z_][a-zA-Z0-9_]*"|[a-zA-Z_][a-zA-Z0-9_]*)';
 
 export function parseHints(migrationSql: string): MigrationHint[] {
   const sql = stripComments(migrationSql);
@@ -111,7 +114,7 @@ export function parseHints(migrationSql: string): MigrationHint[] {
   }
 
   // CREATE UNIQUE INDEX ... ON t (exprs)
-  for (const m of sql.matchAll(/create\s+unique\s+index[^;]*?\bon\s+(?:"?[a-zA-Z_][\w]*"?\.)?"?([a-zA-Z_][\w]*)"?\s*\(/gi)) {
+  for (const m of sql.matchAll(/create\s+unique\s+index[^;]*?\bon\s+(?:"?[a-zA-Z_][\w]*"?\.)?("[a-zA-Z_][\w]*"|[a-zA-Z_][\w]*)\s*\(/gi)) {
     const table = normalizeIdent(m[1]);
     const openIdx = sql.indexOf('(', m.index ?? 0);
     const inside = extractParenContent(sql, openIdx);
@@ -200,6 +203,29 @@ export function parseHints(migrationSql: string): MigrationHint[] {
     });
   }
 
+  // INSERT INTO dest (...) SELECT ... FROM src WHERE col = 'lit' AND ...
+  // Data migrations copy only rows matching the WHERE clause; seed
+  // candidates must satisfy those literal conditions to be copied at all.
+  for (const m of sql.matchAll(/insert\s+into\s+(?:"?[a-zA-Z_][\w]*"?\.)?"?[a-zA-Z_][\w]*"?\s*\([^)]*\)\s*select\b[^;]*?\bfrom\s+(?:"?[a-zA-Z_][\w]*"?\.)?("[a-zA-Z_][\w]*"|[a-zA-Z_][\w]*)\s+where\s+([^;]+)/gi)) {
+    const table = normalizeIdent(m[1]);
+    const conditions: { column: string; value: string | number }[] = [];
+    for (const part of m[2].split(/\s+and\s+/i)) {
+      const cm = part.trim().match(new RegExp(`^(?:\\w+\\.)?${IDENT}\\s*=\\s*('(?:[^']|'')*'|-?\\d+(?:\\.\\d+)?)$`, 'i'));
+      if (!cm) continue;
+      const raw = cm[2];
+      const value = raw.startsWith("'") ? raw.slice(1, -1).replace(/''/g, "'") : Number(raw);
+      conditions.push({ column: normalizeIdent(cm[1]), value });
+    }
+    if (conditions.length === 0) continue;
+    push({
+      kind: 'seed-condition',
+      table,
+      columns: conditions.map((c) => c.column),
+      detail: JSON.stringify(conditions),
+      label: `Seed rows in ${table} matching WHERE (${conditions.map((c) => `${c.column} = ${JSON.stringify(c.value)}`).join(' AND ')})`,
+    });
+  }
+
   return hints;
 }
 
@@ -208,41 +234,43 @@ export function checkViolation(expr: string | undefined): { column: string; valu
   if (!expr) return undefined;
   const e = expr.trim();
   // length(col) >= n  -> short string ; length(col) <= n -> long string
+  // NOTE: IDENT has exactly one capture group; indices below are col=1, op=2, n=3.
   let m = e.match(new RegExp(`length\\s*\\(\\s*${IDENT}\\s*\\)\\s*(>=|>|<=|<)\\s*(\\d+)`, 'i'));
   if (m) {
-    const col = normalizeIdent(m[2]);
-    const n = parseInt(m[4], 10);
-    if (m[3] === '>=' || m[3] === '>') {
-      const len = Math.max(0, (m[3] === '>=' ? n - 1 : n));
-      return { column: col, value: 'x'.repeat(len) || '', note: `length(${col}) must be ${m[3]} ${n}` };
+    const col = normalizeIdent(m[1]);
+    const op = m[2];
+    const n = parseInt(m[3], 10);
+    if (op === '>=' || op === '>') {
+      const len = Math.min(100_000, Math.max(0, op === '>=' ? n - 1 : n));
+      return { column: col, value: 'x'.repeat(len), note: `length(${col}) must be ${op} ${n}` };
     }
-    return { column: col, value: 'x'.repeat(n + 1), note: `length(${col}) must be ${m[3]} ${n}` };
+    return { column: col, value: 'x'.repeat(Math.min(100_000, n + 1)), note: `length(${col}) must be ${op} ${n}` };
   }
   // col > n, col >= n, col < n, col <= n, col = n, col <> n (numeric)
   m = e.match(new RegExp(`^${IDENT}\\s*(>=|<=|<>|!=|>|<|=)\\s*(-?\\d+(?:\\.\\d+)?)$`, 'i')) ??
     e.match(new RegExp(`${IDENT}\\s*(>=|<=|<>|!=|>|<|=)\\s*(-?\\d+(?:\\.\\d+)?)`, 'i'));
   if (m) {
-    const col = normalizeIdent(m[2]);
-    const op = m[3];
-    const n = parseFloat(m[4]);
+    const col = normalizeIdent(m[1]);
+    const op = m[2];
+    const n = parseFloat(m[3]);
     const value = op === '>' || op === '>=' ? (op === '>' ? n : n - 1) : op === '<' || op === '<=' ? (op === '<' ? n : n + 1) : op === '=' ? n + 1 : n;
     return { column: col, value, note: `${col} ${op} ${n}` };
   }
   // col <> '' / col != ''
   m = e.match(new RegExp(`${IDENT}\\s*(?:<>|!=)\\s*''`, 'i'));
-  if (m) return { column: normalizeIdent(m[2]), value: '', note: `${normalizeIdent(m[2])} must not be empty` };
+  if (m) return { column: normalizeIdent(m[1]), value: '', note: `${normalizeIdent(m[1])} must not be empty` };
   // col IN (...)
   m = e.match(new RegExp(`${IDENT}\\s+in\\s*\\(([^)]+)\\)`, 'i'));
   if (m) {
-    const col = normalizeIdent(m[2]);
-    const list = m[3];
+    const col = normalizeIdent(m[1]);
+    const list = m[2];
     if (/'/.test(list)) return { column: col, value: '__not_in_list__', note: `${col} must be one of the listed values` };
     const nums = list.match(/-?\d+(?:\.\d+)?/g)?.map(Number) ?? [];
     return { column: col, value: nums.length ? Math.max(...nums) + 1 : 999999, note: `${col} must be one of the listed values` };
   }
   // col IS NOT NULL
   m = e.match(new RegExp(`${IDENT}\\s+is\\s+not\\s+null`, 'i'));
-  if (m) return { column: normalizeIdent(m[2]), value: null, note: `${normalizeIdent(m[2])} must not be NULL` };
+  if (m) return { column: normalizeIdent(m[1]), value: null, note: `${normalizeIdent(m[1])} must not be NULL` };
   // simple comparisons flipped: n < col
   m = e.match(new RegExp(`(-?\\d+(?:\\.\\d+)?)\\s*(>=|<=|<>|!=|>|<|=)\\s*${IDENT}`, 'i'));
   if (m) {
@@ -257,5 +285,11 @@ export function checkViolation(expr: string | undefined): { column: string; valu
 
 export function needsFreshDatabase(migrationSql: string): boolean {
   const sql = stripComments(migrationSql);
-  return /\bconcurrently\b/i.test(sql) || /\bcommit\b/i.test(sql) || /(^|;)\s*begin\b/i.test(sql);
+  return (
+    /\bconcurrently\b/i.test(sql) ||
+    /\bstart\s+transaction\b/i.test(sql) ||
+    // Transaction-ending/control statements at statement boundaries
+    // (COMMIT, END, BEGIN) break rollback-trial isolation.
+    /(^|;)\s*(begin|commit|end)\b/i.test(sql)
+  );
 }
