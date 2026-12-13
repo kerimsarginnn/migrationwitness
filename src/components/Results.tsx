@@ -1,26 +1,21 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import type { AnalysisResult, PgErrorInfo, ProgressEvent } from '../engine/types';
 
 type Status = 'idle' | 'running' | 'done';
+type Tone = 'fail' | 'pass' | 'warn';
 
-function verdictFor(result: AnalysisResult): { chip: string; tone: 'fail' | 'pass' | 'warn'; sentence: string } {
+function verdictFor(result: AnalysisResult): { chip: string; tone: Tone; sentence: string } {
   switch (result.outcome) {
     case 'counterexample-found':
-      return {
-        chip: 'BREAKS — VERIFIED',
-        tone: 'fail',
-        sentence: result.title,
-      };
+      return { chip: 'BREAKS — VERIFIED', tone: 'fail', sentence: result.title };
     case 'no-counterexample':
-      return { chip: 'NO BREAK FOUND', tone: 'pass', sentence: result.title };
-    case 'invalid-schema':
-      return { chip: 'NOT VERIFIED', tone: 'warn', sentence: 'Original schema could not be applied' };
+      return { chip: 'NO BREAK FOUND', tone: 'warn', sentence: result.title };
     case 'migration-fails-empty':
       return { chip: 'FAILS WITHOUT DATA', tone: 'warn', sentence: result.title };
-    case 'unsupported':
+    case 'invalid-schema':
+      return { chip: 'NOT VERIFIED', tone: 'warn', sentence: 'Original schema could not be applied' };
+    default:
       return { chip: 'NOT VERIFIED', tone: 'warn', sentence: result.title };
-    case 'interrupted':
-      return { chip: 'NOT VERIFIED', tone: 'warn', sentence: 'Analysis interrupted' };
   }
 }
 
@@ -44,6 +39,16 @@ async function copyText(text: string): Promise<boolean> {
     ta.remove();
     return ok;
   }
+}
+
+function download(filename: string, content: string, type: string) {
+  const blob = new Blob([content], { type });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
 }
 
 function ErrorBlock({ error, label }: { error: PgErrorInfo; label: string }) {
@@ -82,32 +87,62 @@ function ErrorBlock({ error, label }: { error: PgErrorInfo; label: string }) {
   );
 }
 
+interface RunSnapshot {
+  schemaSql: string;
+  migrationSql: string;
+  seed: number;
+  budget: number;
+  exampleName: string;
+}
+
 interface Props {
   status: Status;
   result: AnalysisResult | null;
   progress: ProgressEvent | null;
   elapsedMs: number;
+  snapshot: RunSnapshot | null;
+  isStale: boolean;
+  catalogNo: number | null;
 }
 
-export default function Results({ status, result, progress, elapsedMs }: Props) {
+export default function Results({ status, result, progress, elapsedMs, snapshot, isStale, catalogNo }: Props) {
   const [copiedRepro, setCopiedRepro] = useState(false);
+  const [expanded, setExpanded] = useState<Set<string>>(new Set());
+
+  const groupedRows = useMemo(() => {
+    if (!result?.counterexample) return [];
+    const groups = new Map<string, { table: string; columns: string[]; rows: Record<string, string | null>[] }>();
+    for (const row of result.counterexample.rows) {
+      let g = groups.get(row.table);
+      if (!g) {
+        g = { table: row.table, columns: [], rows: [] };
+        groups.set(row.table, g);
+      }
+      for (const col of Object.keys(row.values)) {
+        if (!g.columns.includes(col)) g.columns.push(col);
+      }
+      g.rows.push(row.values);
+    }
+    return [...groups.values()];
+  }, [result]);
 
   if (status === 'idle' && !result) {
     return (
       <section className="results-panel" aria-label="Results">
-        <p className="micro-label">Verdict</p>
+        <CustodyRail status={status} progress={progress} result={result} />
+        <p className="micro-label">Verdict taxonomy</p>
         <div className="verdict-taxonomy">
           <div className="vt-row">
             <span className="chip chip-fail">BREAKS — VERIFIED</span>
-            <span>Real PostgreSQL executed both steps: the generated rows are accepted by your schema, then the migration fails on them.</span>
+            <span>Real PostgreSQL executed both steps in a fresh database: the generated rows satisfy your schema, then the migration fails on them.</span>
           </div>
           <div className="vt-row">
-            <span className="chip chip-pass">NO BREAK FOUND</span>
-            <span>Generated candidates ran and none broke the migration. This is <strong>not</strong> a safety proof — it is bounded by the search budget and supported categories.</span>
+            <span className="chip chip-warn">NO BREAK FOUND</span>
+            <span>Valid generated datasets executed the migration and none broke it. This is <strong>not</strong> a safety proof — it is bounded by the search budget, seed, and supported categories.</span>
           </div>
           <div className="vt-row">
             <span className="chip chip-warn">NOT VERIFIED</span>
-            <span>The schema or migration could not run at all. The real PostgreSQL error is shown — nothing is guessed.</span>
+            <span>Inconclusive, invalid input, timeout, or interrupted — each is labeled separately, with the real error or the actual search counts. Nothing is guessed.</span>
           </div>
         </div>
         <p className="results-hint">
@@ -122,19 +157,21 @@ export default function Results({ status, result, progress, elapsedMs }: Props) 
     const pct = progress && progress.planned > 0 ? Math.min(100, Math.round((progress.tested / progress.planned) * 100)) : 0;
     return (
       <section className="results-panel" aria-label="Analysis in progress">
-        <p className="micro-label">Analysis running</p>
+        <CustodyRail status={status} progress={progress} result={result} />
+        <p className="micro-label">Analysis running{catalogNo ? ` · record MW-${String(catalogNo).padStart(4, '0')}` : ''}</p>
         <div className="run-steps" role="status" aria-live="polite">
           <p className="run-step active">{progress?.message ?? 'Starting PostgreSQL in a Web Worker…'}</p>
-          {progress?.phase !== 'schema' && <p className="run-step done">Original schema applied</p>}
-          {progress && progress.phase !== 'schema' && progress.phase !== 'empty' && (
-            <p className="run-step done">Migration passes on an empty database — now probing with generated data</p>
+          {progress && progress.phase !== 'init' && progress.phase !== 'schema' && <p className="run-step done">PostgreSQL initialized · original schema applied</p>}
+          {progress && ['empty', 'generating', 'testing', 'reducing', 'verify'].includes(progress.phase) && (
+            <p className="run-step done">Migration passes against the baseline under test — probing with generated data</p>
           )}
+          {progress?.phase === 'verify' && <p className="run-step done">Candidate found — minimized fixture is being re-verified in a fresh database</p>}
         </div>
         <div className="progress-track" aria-hidden="true">
           <div className="progress-fill" style={{ transform: `scaleX(${pct / 100})` }} />
         </div>
         <p className="run-meta mono">
-          {progress ? `${progress.tested} / ${progress.planned} candidates` : 'starting…'} · {(elapsedMs / 1000).toFixed(1)}s
+          {progress ? `${progress.tested} attempted / ${progress.planned} budget` : 'starting…'} · {(elapsedMs / 1000).toFixed(1)}s
         </p>
       </section>
     );
@@ -143,39 +180,145 @@ export default function Results({ status, result, progress, elapsedMs }: Props) 
   if (!result) return null;
   const v = verdictFor(result);
   const ce = result.counterexample;
+  const stats = result.stats;
 
-  const downloadRepro = () => {
-    if (!ce) return;
-    const blob = new Blob([ce.reproductionSql], { type: 'text/sql' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'migrationwitness-reproduction.sql';
-    a.click();
-    URL.revokeObjectURL(url);
+  const exportJson = () => {
+    const payload = {
+      tool: 'MigrationWitness',
+      engineVersion: result.engineVersion,
+      runId: result.runId ?? null,
+      catalogNo: catalogNo ? `MW-${String(catalogNo).padStart(4, '0')}` : null,
+      outcome: result.outcome,
+      title: result.title,
+      summary: result.summary,
+      inputs: snapshot
+        ? { schemaSql: snapshot.schemaSql, migrationSql: snapshot.migrationSql, seed: snapshot.seed, budget: snapshot.budget, example: snapshot.exampleName }
+        : null,
+      baseline: { label: result.baselineLabel, ok: result.emptyDb.ok, error: result.emptyDb.error ?? null },
+      stats,
+      postgresVersion: result.postgresVersion ?? null,
+      finalVerification: result.finalVerification,
+      counterexample: ce
+        ? {
+            category: ce.category,
+            strategy: ce.strategy,
+            affectedTables: ce.affectedTables,
+            statements: ce.statements,
+            rows: ce.rows,
+            migrationError: ce.migrationError,
+          }
+        : null,
+      targetedHints: result.targetedHints,
+      notes: result.notes,
+      exportedAt: new Date().toISOString(),
+    };
+    download('migrationwitness-result.json', JSON.stringify(payload, null, 2), 'application/json');
   };
+
+  const fenceFor = (content: string): string => {
+    let longest = 0;
+    for (const m of content.matchAll(/`+/g)) longest = Math.max(longest, m[0].length);
+    return '`'.repeat(Math.max(3, longest + 1));
+  };
+
+  const exportMarkdown = () => {
+    const err = ce?.migrationError ?? result.emptyDb.error ?? result.schemaError;
+    const lines = [
+      `# MigrationWitness evidence report — ${result.title}`,
+      '',
+      `- Verdict: ${v.chip}`,
+      `- Engine: ${result.engineVersion}${result.postgresVersion ? ` · PostgreSQL ${result.postgresVersion}` : ''}`,
+      `- Seed / budget: ${result.seed} / ${result.budget}`,
+      `- Baseline (${result.baselineLabel}): ${result.emptyDb.ok ? 'migration succeeds' : 'migration fails'}`,
+      `- Final fresh-database verification: ${result.finalVerification.performed ? (result.finalVerification.ok ? 'passed' : 'failed') : 'not performed'}`,
+      '',
+      '## Search coverage',
+      '',
+      `- Generated: ${stats.generated}`,
+      `- Attempted: ${stats.attempted}`,
+      `- Rejected by original schema: ${stats.rejectedBySchema}`,
+      `- Valid datasets (migration executed): ${stats.validDatasets}`,
+      `- Minimization attempts: ${stats.minimizationAttempts}`,
+      '',
+      '## Summary',
+      '',
+      result.summary,
+      '',
+    ];
+    if (ce) {
+      lines.push('## Counterexample rows', '');
+      for (const g of groupedRows) {
+        lines.push(`### ${g.table}`, '', `| ${g.columns.join(' | ')} |`, `| ${g.columns.map(() => '---').join(' | ')} |`);
+        for (const r of g.rows) {
+          lines.push(`| ${g.columns.map((c) => (r[c] === null || r[c] === undefined ? 'NULL' : String(r[c]).replace(/\|/g, '\\|'))).join(' | ')} |`);
+        }
+        lines.push('');
+      }
+    }
+    if (err) {
+      const fence = fenceFor([err.message, err.detail ?? '', err.hint ?? ''].join('\n'));
+      lines.push('## PostgreSQL error (verbatim)', '', fence, `ERROR ${err.code ?? ''} (${err.message})`.trim(), err.detail ? `DETAIL: ${err.detail}` : '', err.hint ? `HINT: ${err.hint}` : '', fence, '');
+    }
+    if (ce) {
+      const fence = fenceFor(ce.reproductionSql);
+      lines.push('## Reproduction SQL', '', `${fence}sql`, ce.reproductionSql, fence, '');
+    }
+    if (snapshot) {
+      const f1 = fenceFor(snapshot.schemaSql);
+      const f2 = fenceFor(snapshot.migrationSql);
+      lines.push('## Analyzed inputs', '', '### Schema', '', `${f1}sql`, snapshot.schemaSql, f1, '', '### Migration', '', `${f2}sql`, snapshot.migrationSql, f2, '');
+    }
+    lines.push('## Limitations', '', 'A bounded search finding nothing is not proof of safety. Concurrency, locking, production-scale performance, and extensions beyond the bundled engine are out of scope. Reproduction verified against the PostgreSQL version above; behavior can differ across versions.', '');
+    download('migrationwitness-report.md', lines.filter((l) => l !== '').join('\n'), 'text/markdown');
+  };
+
+  const toggleCell = (key: string) =>
+    setExpanded((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
 
   return (
     <section className="results-panel" aria-label="Results">
+      <CustodyRail status={status} progress={progress} result={result} />
+      {isStale && (
+        <p className="stale-banner" role="alert">
+          Stale result — the inputs have changed since this run. This verdict describes the SQL snapshot it was run on, not the current editor contents. Run again to verify the current SQL.
+        </p>
+      )}
       <div className={`verdict verdict-${v.tone}`} role="status">
         <span className={`chip chip-${v.tone}`}>{v.chip}</span>
         <div>
           <h2 className="verdict-title">{v.sentence}</h2>
           <p className="verdict-summary">{result.summary}</p>
+          {snapshot && (
+            <p className="verdict-snapshot mono">
+              run on: {snapshot.exampleName} · seed {snapshot.seed} · budget {snapshot.budget}
+              {result.runId ? ` · ${result.runId}` : ''}
+            </p>
+          )}
         </div>
       </div>
 
       <div className="empty-vs">
         <div className={`ev-card ${result.emptyDb.ok ? 'ok' : 'bad'}`}>
-          <p className="micro-label">Empty database</p>
+          <p className="micro-label">Baseline: {result.baselineLabel}</p>
           <p className="ev-state">{result.emptyDb.ok ? 'Migration succeeds' : 'Migration fails'}</p>
-          <p className="ev-note">{result.emptyDb.ok ? 'No rows exist yet.' : 'Fails before any data is involved.'}</p>
+          <p className="ev-note">{result.emptyDb.ok ? 'No generated rows involved.' : 'Fails before generated data is introduced.'}</p>
         </div>
-        <div className={`ev-card ${ce ? 'bad' : result.outcome === 'no-counterexample' ? 'ok' : 'neutral'}`}>
+        <div className={`ev-card ${ce ? 'bad' : result.outcome === 'no-counterexample' ? 'neutral' : 'neutral'}`}>
           <p className="micro-label">With generated data</p>
           <p className="ev-state">{ce ? 'Migration fails' : result.outcome === 'no-counterexample' ? 'No break found' : '—'}</p>
           <p className="ev-note">
-            {ce ? `${ce.rows.length} valid record(s) in ${ce.affectedTables.join(', ')}.` : result.outcome === 'no-counterexample' ? `${result.candidatesTested} candidate set(s) tested.` : 'See error below.'}
+            {ce
+              ? `${ce.rows.length} valid record(s) in ${ce.affectedTables.join(', ')} — independently re-verified in two fresh databases.`
+              : result.outcome === 'no-counterexample'
+                ? `${stats.validDatasets} valid dataset(s) executed the migration; none broke it.`
+                : result.outcome === 'inconclusive'
+                  ? `0 valid datasets survived the original schema (${stats.rejectedBySchema} rejected).`
+                  : 'See error below.'}
           </p>
         </div>
       </div>
@@ -184,39 +327,59 @@ export default function Results({ status, result, progress, elapsedMs }: Props) 
         <>
           <div className="result-section">
             <h3>
-              Counterexample rows <span className="section-note">accepted by the original schema · minimized</span>
+              Counterexample rows <span className="section-note">explicitly inserted values · locally minimized · grouped by table</span>
             </h3>
             <p className="explanation">{ce.explanation}</p>
-            <div className="rows-table-wrap">
-              <table className="rows-table">
-                <thead>
-                  <tr>
-                    <th>#</th>
-                    <th>Table</th>
-                    {Object.keys(ce.rows[0]?.values ?? {}).map((c) => (
-                      <th key={c}>{c}</th>
-                    ))}
-                  </tr>
-                </thead>
-                <tbody>
-                  {ce.rows.map((r, i) => (
-                    <tr key={i}>
-                      <td className="row-idx">{i + 1}</td>
-                      <td className="row-table">{r.table}</td>
-                      {Object.entries(r.values).map(([col, val]) => (
-                        <td key={col} className={val === 'NULL' ? 'cell-null' : val.length > 40 ? 'cell-long' : undefined} title={val.length > 40 ? `${val.length} chars` : undefined}>
-                          {val === 'NULL' ? 'NULL' : val.length > 40 ? `${val.slice(0, 40)}… (${val.length} chars)` : val}
-                        </td>
+            {groupedRows.map((g) => (
+              <div key={g.table} className="rows-group">
+                <p className="rows-group-title mono">{g.table} <span>({g.rows.length} record{g.rows.length === 1 ? '' : 's'})</span></p>
+                <div className="rows-table-wrap">
+                  <table className="rows-table">
+                    <thead>
+                      <tr>
+                        <th>#</th>
+                        {g.columns.map((c) => (
+                          <th key={c}>{c}</th>
+                        ))}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {g.rows.map((values, ri) => (
+                        <tr key={ri}>
+                          <td className="row-idx">{ri + 1}</td>
+                          {g.columns.map((col) => {
+                            const val = values[col];
+                            const key = `${g.table}-${ri}-${col}`;
+                            const isOpen = expanded.has(key);
+                            const display =
+                              val === null || val === undefined
+                                ? 'NULL'
+                                : !isOpen && val.length > 40
+                                  ? `${val.slice(0, 40)}… (${val.length} chars)`
+                                  : val;
+                            return (
+                              <td key={col} className={val === null || val === undefined ? 'cell-null' : undefined}>
+                                {display}
+                                {val !== null && val !== undefined && val.length > 40 && (
+                                  <button type="button" className="cell-expand" onClick={() => toggleCell(key)} aria-expanded={isOpen} aria-label={`Toggle full value of ${col} row ${ri + 1}`}>
+                                    {isOpen ? 'show less' : 'show all'}
+                                  </button>
+                                )}
+                              </td>
+                            );
+                          })}
+                        </tr>
                       ))}
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            ))}
+            <p className="repro-note">Columns the fixture omits take their schema defaults in PostgreSQL; only explicitly supplied values are listed here.</p>
           </div>
 
           <div className="result-section">
-            <ErrorBlock error={ce.migrationError} label="PostgreSQL response — with the generated data" />
+            <ErrorBlock error={ce.migrationError} label="PostgreSQL response — with the generated data (fresh-database verification)" />
           </div>
 
           <div className="result-section">
@@ -235,31 +398,71 @@ export default function Results({ status, result, progress, elapsedMs }: Props) 
                 >
                   {copiedRepro ? 'Copied' : 'Copy SQL'}
                 </button>
-                <button type="button" className="mini-btn" onClick={downloadRepro}>
+                <button type="button" className="mini-btn primary" onClick={() => download('migrationwitness-reproduction.sql', ce.reproductionSql, 'text/sql')}>
                   Download .sql
                 </button>
+                <button type="button" className="mini-btn" onClick={exportJson}>JSON</button>
+                <button type="button" className="mini-btn" onClick={exportMarkdown}>Markdown report</button>
               </span>
             </div>
             <pre className="repro-sql" tabIndex={0}>{ce.reproductionSql}</pre>
-            <p className="repro-note">Run it top to bottom against any PostgreSQL ≥ 14: the inserts succeed, the migration fails with the error above.</p>
+            <p className="repro-note">Run it top to bottom against any PostgreSQL ≥ 14: the inserts succeed under the original schema, the migration then fails with the error above. Verified by MigrationWitness in a fresh database{result.postgresVersion ? ` (PostgreSQL ${result.postgresVersion})` : ''}.</p>
           </div>
         </>
       )}
 
-      {result.outcome === 'invalid-schema' && result.schemaError && (
+      {result.outcome !== 'counterexample-found' && (
         <div className="result-section">
-          <ErrorBlock error={result.schemaError} label="PostgreSQL response — original schema" />
-        </div>
-      )}
-      {result.outcome === 'migration-fails-empty' && result.emptyDb.error && (
-        <div className="result-section">
-          <ErrorBlock error={result.emptyDb.error} label="PostgreSQL response — empty database" />
+          {(result.schemaError || result.emptyDb.error || result.firstRejection) && (
+            <ErrorBlock
+              error={result.schemaError ?? result.emptyDb.error ?? result.firstRejection!}
+              label={
+                result.outcome === 'invalid-schema'
+                  ? 'PostgreSQL response — original schema'
+                  : result.outcome === 'migration-fails-empty'
+                    ? 'PostgreSQL response — baseline'
+                    : 'First candidate rejection by the original schema'
+              }
+            />
+          )}
+          {result.outcome === 'no-counterexample' && (
+            <div className="next-actions">
+              <p className="micro-label">Next actions</p>
+              <ul>
+                <li>Increase the search budget or change the seed, then run again.</li>
+                <li>Re-read the limitations below — locking, scale, and unsupported constructs are not covered.</li>
+              </ul>
+            </div>
+          )}
+          {result.outcome === 'inconclusive' && (
+            <div className="next-actions">
+              <p className="micro-label">Why inconclusive</p>
+              <ul>
+                <li>Every generated dataset was rejected by existing constraints, so the migration was never tested against valid data.</li>
+                <li>Try a schema variant without the blocking CHECK, or accept that this search cannot reach a verdict here.</li>
+              </ul>
+            </div>
+          )}
         </div>
       )}
 
+      <div className="result-section">
+        <h3>Search ledger</h3>
+        <dl className="stats-grid mono">
+          <div><dt>Generated</dt><dd>{stats.generated}</dd></div>
+          <div><dt>Attempted</dt><dd>{stats.attempted}</dd></div>
+          <div><dt>Rejected by schema</dt><dd>{stats.rejectedBySchema}</dd></div>
+          <div><dt>Valid datasets</dt><dd>{stats.validDatasets}</dd></div>
+          <div><dt>Migration executions</dt><dd>{stats.migrationExecutions}</dd></div>
+          <div><dt>Minimization attempts</dt><dd>{stats.minimizationAttempts}</dd></div>
+          <div><dt>Fresh-DB verification</dt><dd>{result.finalVerification.performed ? (result.finalVerification.ok ? 'passed' : 'failed') : '—'}</dd></div>
+          <div><dt>Elapsed</dt><dd>{(result.elapsedMs / 1000).toFixed(2)}s</dd></div>
+        </dl>
+      </div>
+
       {result.targetedHints.length > 0 && (
         <div className="result-section">
-          <h3>Migration hints targeted</h3>
+          <h3>Migration hints targeted <span className="section-note">(prioritization only — causes above come from PostgreSQL errors)</span></h3>
           <ul className="hint-list mono">
             {result.targetedHints.map((h) => (
               <li key={h}>{h}</li>
@@ -269,15 +472,83 @@ export default function Results({ status, result, progress, elapsedMs }: Props) 
       )}
 
       <footer className="result-meta mono">
-        <span>{result.candidatesTested} candidates tested</span>
-        <span>budget {result.budget}</span>
+        <span>engine {result.engineVersion}</span>
+        {result.postgresVersion && <span>PostgreSQL {result.postgresVersion}</span>}
         <span>seed {result.seed}</span>
-        <span>{(result.elapsedMs / 1000).toFixed(2)}s</span>
-        <span>PostgreSQL (PGlite, in-browser)</span>
+        <span>budget {result.budget}</span>
+        {catalogNo ? <span>record MW-{String(catalogNo).padStart(4, '0')}</span> : null}
       </footer>
       {result.notes.map((n) => (
         <p className="result-note" key={n}>{n}</p>
       ))}
+      <div className="export-row">
+        <span className="micro-label">Export this result</span>
+        <span className="repro-actions">
+          <button type="button" className="mini-btn" onClick={exportJson}>Download JSON</button>
+          <button type="button" className="mini-btn" onClick={exportMarkdown}>Download Markdown</button>
+        </span>
+      </div>
     </section>
+  );
+}
+
+type StationState = 'pending' | 'active' | 'done';
+
+/**
+ * Custody rail: schema → specimens → migration → verdict, driven by real
+ * progress/result state. Completed stations use the accent (not "success
+ * green"); only the verdict station takes the verdict's semantic colour,
+ * and the migration station reflects the actual baseline outcome.
+ */
+function CustodyRail({ status, progress, result }: { status: Status; progress: ProgressEvent | null; result: AnalysisResult | null }) {
+  const phase = progress?.phase;
+  const inPhase = (...ps: string[]) => phase !== undefined && ps.includes(phase);
+  const schemaState: StationState =
+    status === 'running' && (phase === 'init' || phase === 'schema') ? 'active'
+    : status === 'done' || inPhase('empty', 'generating', 'testing', 'reducing', 'verify') ? 'done' : 'pending';
+  const specimenState: StationState =
+    status === 'running' && inPhase('generating', 'testing', 'reducing') ? 'active'
+    : status === 'done' || phase === 'verify' ? 'done' : 'pending';
+  const migrationState: StationState =
+    status === 'running' && inPhase('empty', 'testing') ? 'active'
+    : status === 'done' || inPhase('generating', 'reducing', 'verify') ? 'done' : 'pending';
+  const verdictState: StationState =
+    status === 'running' && phase === 'verify' ? 'active' : status === 'done' && result ? 'done' : 'pending';
+
+  const detail: Record<string, string> = {
+    Schema: schemaState === 'done' ? 'applied' : schemaState === 'active' ? 'applying…' : '',
+    Specimens:
+      specimenState === 'active' ? 'searching…'
+      : specimenState === 'done' && result ? `${result.stats.validDatasets} valid`
+      : specimenState === 'done' ? 'searched' : '',
+    Migration:
+      migrationState === 'active' ? (phase === 'empty' ? 'baseline…' : 'executing…')
+      : migrationState === 'done' && result ? (result.emptyDb.ok ? 'baseline passed' : 'baseline failed')
+      : '',
+    Verdict:
+      verdictState === 'active' ? 'verifying…'
+      : verdictState === 'done' && result ? result.outcome.replace(/-/g, ' ')
+      : '',
+  };
+  const verdictTone = result?.outcome === 'counterexample-found' ? 'fail' : result?.outcome === 'no-counterexample' ? 'warn' : 'warn';
+  const stations: { label: string; state: StationState }[] = [
+    { label: 'Schema', state: schemaState },
+    { label: 'Specimens', state: specimenState },
+    { label: 'Migration', state: migrationState },
+    { label: 'Verdict', state: verdictState },
+  ];
+  return (
+    <ol className="custody-rail custody-rail-inpanel" aria-label="Analysis custody chain">
+      {stations.map((st, i) => (
+        <li key={st.label} className={`custody-station is-${st.state}${st.label === 'Verdict' && st.state === 'done' ? ` custody-verdict-${verdictTone}` : ''}${st.label === 'Migration' && st.state === 'done' && result ? ` custody-migration-${result.emptyDb.ok ? 'pass' : 'bad'}` : ''}`}>
+          <span className="custody-dot" aria-hidden="true" />
+          <span className="custody-text">
+            <span className="custody-label">{st.label}</span>
+            {detail[st.label] && <span className="custody-detail">{detail[st.label]}</span>}
+          </span>
+          {i < stations.length - 1 && <span className="custody-link" aria-hidden="true" />}
+        </li>
+      ))}
+    </ol>
   );
 }

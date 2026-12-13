@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
+  <rect width="1200" height="630" fill="#0B0D0E"/>
+  <rect x="48" y="48" width="1104" height="534" fill="none" stroke="#262B31" stroke-width="1.5"/>
+  <rect x="72" y="72" width="34" height="34" rx="7" fill="none" stroke="#E6E9EC" stroke-width="2.5"/>
+  <circle cx="89" cy="89" r="5" fill="#FF6B5E"/>
+  <text x="124" y="98" font-family="Georgia, serif" font-size="27" fill="#E6E9EC">Migration<tspan font-weight="bold">Witness</tspan></text>
+  <text x="900" y="98" font-family="monospace" font-size="16" letter-spacing="3" fill="#8A949E">MW-0001</text>
+  <text x="72" y="210" font-family="Georgia, serif" font-size="64" fill="#E6E9EC">Find the data that breaks</text>
+  <text x="72" y="282" font-family="Georgia, serif" font-size="64" fill="#FF6B5E">your migration.</text>
+  <text x="72" y="340" font-family="system-ui, sans-serif" font-size="23" fill="#A7B0BA">Records valid under your schema, proven to break it —</text>
+  <text x="72" y="372" font-family="system-ui, sans-serif" font-size="23" fill="#A7B0BA">executed in real PostgreSQL, inside your browser.</text>
+  <line x1="72" y1="440" x2="1128" y2="440" stroke="#262B31" stroke-width="1.5"/>
+  <circle cx="84" cy="476" r="7" fill="#5FD08A"/><text x="104" y="483" font-family="monospace" font-size="17" letter-spacing="2" fill="#A7B0BA">SCHEMA</text>
+  <text x="190" y="483" font-family="monospace" font-size="17" fill="#343B42">——→</text>
+  <circle cx="290" cy="476" r="7" fill="#5FD08A"/><text x="310" y="483" font-family="monospace" font-size="17" letter-spacing="2" fill="#A7B0BA">SPECIMENS</text>
+  <text x="455" y="483" font-family="monospace" font-size="17" fill="#343B42">——→</text>
+  <circle cx="555" cy="476" r="7" fill="#5FD08A"/><text x="575" y="483" font-family="monospace" font-size="17" letter-spacing="2" fill="#A7B0BA">MIGRATION</text>
+  <text x="710" y="483" font-family="monospace" font-size="17" fill="#343B42">——→</text>
+  <circle cx="810" cy="476" r="7" fill="#FF6B5E"/><text x="830" y="483" font-family="monospace" font-size="17" letter-spacing="2" fill="#FF6B5E">VERDICT</text>
+  <rect x="72" y="516" width="300" height="40" rx="20" fill="#2A1715" stroke="#FF6B5E"/>
+  <text x="96" y="543" font-family="monospace" font-size="17" letter-spacing="2" fill="#FF6B5E">BREAKS — VERIFIED</text>
+  <text x="860" y="543" font-family="monospace" font-size="16" fill="#8A949E">mksargin.tech</text>
+</svg>

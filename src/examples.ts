@@ -3,6 +3,9 @@ export interface Example {
   name: string;
   category: string;
   teaches: string;
+  /** Test-asserted expectation; the engine still has to prove it live. */
+  expected: string;
+  group: string;
   schema: string;
   migration: string;
   /** Only for verified real-world reconstructions. */
@@ -24,6 +27,8 @@ export const EXAMPLES: Example[] = [
 );`,
     migration: `CREATE UNIQUE INDEX users_email_lower_idx
 ON users (LOWER(email));`,
+    group: 'Constraint changes',
+    expected: 'Expected when run: unique-violation (SQLSTATE 23505)',
   },
   {
     id: 'mastodon',
@@ -38,6 +43,8 @@ ON users (LOWER(email));`,
 );`,
     migration: `CREATE UNIQUE INDEX index_accounts_on_username_and_domain_lower
 ON accounts (lower(username), COALESCE(lower(domain), ''));`,
+    group: 'Real-world incidents',
+    expected: 'Expected when run: unique-violation (23505) — minimal reconstruction',
     sourceUrl: 'https://github.com/mastodon/mastodon/issues/14443',
     sourceLabel: 'mastodon/mastodon#14443',
     realWorld: true,
@@ -55,6 +62,8 @@ ON accounts (lower(username), COALESCE(lower(domain), ''));`,
 );`,
     migration: `ALTER TABLE users
 ALTER COLUMN display_name SET NOT NULL;`,
+    group: 'Constraint changes',
+    expected: 'Expected when run: not-null-violation (23502)',
   },
   {
     id: 'composite-unique',
@@ -71,6 +80,8 @@ ALTER COLUMN display_name SET NOT NULL;`,
     migration: `ALTER TABLE enrollments
 ADD CONSTRAINT enrollments_student_course_key
 UNIQUE (student_id, course_id);`,
+    group: 'Constraint changes',
+    expected: 'Expected when run: unique-violation (23505)',
   },
   {
     id: 'gitlab-lfs',
@@ -86,6 +97,8 @@ UNIQUE (student_id, course_id);`,
 );`,
     migration: `CREATE UNIQUE INDEX index_lfs_objects_projects_unique
 ON lfs_objects_projects (lfs_object_id, project_id, repository_type);`,
+    group: 'Real-world incidents',
+    expected: 'Expected when run: unique-violation (23505) — minimal reconstruction',
     sourceUrl: 'https://gitlab.com/gitlab-org/gitlab/-/issues/199909',
     sourceLabel: 'gitlab#199909',
     realWorld: true,
@@ -102,6 +115,8 @@ ON lfs_objects_projects (lfs_object_id, project_id, repository_type);`,
 );`,
     migration: `ALTER TABLE products
 ALTER COLUMN sku TYPE VARCHAR(10);`,
+    group: 'Type changes',
+    expected: 'Expected when run: string-too-long (22001)',
   },
   {
     id: 'lobehub-varchar',
@@ -115,6 +130,8 @@ ALTER COLUMN sku TYPE VARCHAR(10);`,
 );`,
     migration: `ALTER TABLE agents
 ALTER COLUMN title SET DATA TYPE varchar(255);`,
+    group: 'Real-world incidents',
+    expected: 'Expected when run: string-too-long (22001) — minimal reconstruction',
     sourceUrl: 'https://github.com/lobehub/lobehub/issues/9493',
     sourceLabel: 'lobehub#9493',
     realWorld: true,
@@ -132,6 +149,8 @@ ALTER COLUMN title SET DATA TYPE varchar(255);`,
     migration: `ALTER TABLE accounts
 ADD CONSTRAINT accounts_balance_nonneg
 CHECK (balance >= 0);`,
+    group: 'Constraint changes',
+    expected: 'Expected when run: check-violation (23514)',
   },
   {
     id: 'type-convert',
@@ -146,6 +165,8 @@ CHECK (balance >= 0);`,
     migration: `ALTER TABLE metrics
 ALTER COLUMN value TYPE INTEGER
 USING value::integer;`,
+    group: 'Type changes',
+    expected: 'Expected when run: type-conversion-failure (22P02)',
   },
   {
     id: 'fk-orphan',
@@ -166,6 +187,8 @@ CREATE TABLE orders (
     migration: `ALTER TABLE orders
 ADD CONSTRAINT orders_user_fk
 FOREIGN KEY (user_id) REFERENCES users(id);`,
+    group: 'Foreign keys',
+    expected: 'Expected when run: foreign-key-violation (23503)',
   },
   {
     id: 'add-column',
@@ -179,6 +202,8 @@ FOREIGN KEY (user_id) REFERENCES users(id);`,
 );`,
     migration: `ALTER TABLE users
 ADD COLUMN status TEXT NOT NULL;`,
+    group: 'Constraint changes',
+    expected: 'Expected when run: migration fails with any existing row',
   },
   {
     id: 'safe-index',
@@ -192,5 +217,38 @@ ADD COLUMN status TEXT NOT NULL;`,
 );`,
     migration: `CREATE INDEX users_email_idx
 ON users (email);`,
+    group: 'Controls',
+    expected: 'Expected when run: no counterexample found (never “safe”)',
+  },
+  {
+    id: 'trim-unique',
+    name: 'TRIM() unique index',
+    category: 'Expression uniqueness',
+    teaches:
+      'Values that differ only in surrounding whitespace are distinct today. A TRIM() unique index treats them as the same value.',
+    schema: `CREATE TABLE users (
+    id SERIAL PRIMARY KEY,
+    name TEXT UNIQUE NOT NULL
+);`,
+    migration: `CREATE UNIQUE INDEX users_name_trim_idx
+ON users (TRIM(name));`,
+    group: 'Constraint changes',
+    expected: 'Expected when run: unique-violation (23505)',
+  },
+  {
+    id: 'inconclusive-check',
+    name: 'Inconclusive search',
+    category: 'Existing CHECK blocks filler',
+    teaches:
+      'An existing CHECK restricts status to two values, so most generated fillers are rejected by the original schema. Watch MigrationWitness refuse to claim a verdict when no valid dataset survives.',
+    schema: `CREATE TABLE tasks (
+    id SERIAL PRIMARY KEY,
+    status TEXT NOT NULL CHECK (status IN ('open', 'done')),
+    title TEXT NOT NULL
+);`,
+    migration: `ALTER TABLE tasks
+ADD CONSTRAINT tasks_status_unique UNIQUE (status);`,
+    group: 'Controls',
+    expected: 'Expected when run: inconclusive or a verified duplicate — never a guess',
   },
 ];
