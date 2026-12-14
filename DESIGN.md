@@ -448,3 +448,23 @@ original proposal) or is internally redundant — recorded so nobody
    results in DOM order (no `order` swap); the topbar run button compensates.
 10. **Scrollbars** reuse `--border-strong` as the thumb colour against a
     transparent track — no dedicated scrollbar token exists.
+
+## Round 3 addendum (1.0)
+
+- **Logomark replaced**: the eye mark is gone. Current mark is the
+  "contradiction row" (left record stack → transition arrow → right stack
+  with the middle record filled `--fail`), geometry per
+  `docs/release-design.md` §2 (display ≥24px stroked variant in
+  `src/App.tsx`; solid variant in `public/favicon.svg` / OG art).
+- **Entry**: hero replaced by a compact Discover strip: serif headline,
+  honest live-demo CTA (never overwrites edited SQL), and a labelled
+  illustrative preview of the default example's three-step sequence.
+- **Evidence-first results**: verdict → evidence sequence
+  (baseline → records → migration) → grouped records → verbatim error →
+  explanation → exports; search ledger/hints/notes live in a closed
+  `<details>` diagnostics area. Custody rail remains for idle/running.
+- **Baseline state model**: `emptyDb.status`
+  (passed/failed/not-executed/interrupted/unknown) — unexecuted baselines
+  never render as PostgreSQL rejections.
+- **Mobile**: sticky bottom run bar (single run action; topbar button
+  hidden ≤1023px), Inputs/Results/Examples anchor subnav.

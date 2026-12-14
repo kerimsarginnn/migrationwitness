@@ -119,6 +119,7 @@ npm run lint                      # oxlint
 
 ## Known limitations
 
+- Volatile or session-coupled SQL (random(), set_config triggers, temp tables, advisory locks — including inside schema-defined functions/triggers) is downgraded to inconclusive: determinism cannot be established.
 - Concurrency, locking, lock timeouts, and production-scale performance are
   out of scope (they need a live server and real data volume).
 - Extensions beyond the bundled PGlite set are unavailable; PL/pgSQL-heavy
@@ -133,7 +134,16 @@ npm run lint                      # oxlint
 ## Deployment
 
 Static site. `npm run build` produces `dist/` (the PGlite wasm/data assets
-are emitted automatically). Serve `dist/` from any static host at
-`mksargin.tech`; no environment variables or backend are required.
-If your host supports custom headers, none are required — PGlite runs
-without cross-origin isolation.
+are emitted automatically). Serve `dist/` from any static host **at the
+origin root** of `mksargin.tech` (asset URLs are absolute; a subpath deploy
+needs a rebuild with `base` set). No environment variables or backend.
+
+Required/verified hosting settings (see `docs/release-qa.md` §4):
+
+- `.wasm` → `application/wasm`; `.data` → `application/octet-stream`
+  (vite preview sends an empty Content-Type for `.data` — fix at the host).
+- Cache: hashed `/assets/*` → `public, max-age=31536000, immutable`;
+  `index.html` → `no-cache`; favicon/OG → short-lived public cache.
+- Compress (brotli preferred): WASM 9.47 MB → 2.67 MB, JS 598 KB → 161 KB.
+- **No COOP/COEP headers** — verified unnecessary for this build; do not add.
+- No SPA fallback needed (single page, anchor navigation only).
