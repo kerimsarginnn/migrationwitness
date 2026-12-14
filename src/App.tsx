@@ -32,10 +32,15 @@ interface JournalEntry {
 
 function WitnessMark() {
   return (
-    <svg className="mark" width="26" height="26" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-      <rect x="1.5" y="1.5" width="21" height="21" rx="5" stroke="currentColor" strokeWidth="1.6" />
-      <path d="M5.5 12s2.3-3.9 6.5-3.9S18.5 12 18.5 12s-2.3 3.9-6.5 3.9S5.5 12 5.5 12Z" stroke="currentColor" strokeWidth="1.5" />
-      <circle cx="12" cy="12" r="2.1" fill="currentColor" />
+    <svg className="mark" width="30" height="30" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+      <rect x="3" y="6" width="10" height="4" rx="1.2" stroke="currentColor" strokeWidth="2.2" />
+      <rect x="3" y="14" width="10" height="4" rx="1.2" stroke="currentColor" strokeWidth="2.2" />
+      <rect x="3" y="22" width="10" height="4" rx="1.2" stroke="currentColor" strokeWidth="2.2" />
+      <rect x="19" y="6" width="10" height="4" rx="1.2" stroke="currentColor" strokeWidth="2.2" />
+      <rect x="19" y="14" width="10" height="4" rx="1.2" fill="#FF6B5E" stroke="#FF6B5E" strokeWidth="2.2" />
+      <rect x="19" y="22" width="10" height="4" rx="1.2" stroke="currentColor" strokeWidth="2.2" />
+      <path d="M13.2 16H16.8" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" />
+      <path d="M15.9 13.8L18.1 16l-2.2 2.2" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" />
     </svg>
   );
 }
@@ -60,6 +65,8 @@ export default function App() {
   const catalogRef = useRef(0);
   const [catalogNo, setCatalogNo] = useState<number | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const schemaFileRef = useRef<HTMLInputElement>(null);
+  const migrationFileRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     clientRef.current = new AnalysisClient();
@@ -91,19 +98,19 @@ export default function App() {
     setMigration(ex.migration);
   }, []);
 
-  const run = useCallback(async () => {
+  const run = useCallback(async (override?: { schemaSql: string; migrationSql: string; exampleId: string | null }) => {
     const client = clientRef.current;
     if (!client || status === 'running') return;
     const mySeq = ++runSeqRef.current;
     const cat = ++catalogRef.current;
     const snap: Snapshot = {
-      schemaSql: schema,
-      migrationSql: migration,
+      schemaSql: override?.schemaSql ?? schema,
+      migrationSql: override?.migrationSql ?? migration,
       seed: seedValue,
       budget,
       deadlineMs,
-      exampleName: EXAMPLES.find((e) => e.id === exampleId)?.name ?? 'Custom SQL',
-      exampleId,
+      exampleName: EXAMPLES.find((e) => e.id === (override?.exampleId ?? exampleId))?.name ?? 'Custom SQL',
+      exampleId: override?.exampleId ?? exampleId,
     };
     setSnapshot(snap);
     setCatalogNo(cat);
@@ -141,7 +148,7 @@ export default function App() {
         outcome: 'worker-failed',
         title: 'Analysis worker failed',
         summary: `The in-browser PostgreSQL worker reported an error: ${err instanceof Error ? err.message : String(err)}. No verdict was reached — try again, or reload the page if it persists.`,
-        emptyDb: { ok: false },
+        emptyDb: { status: 'not-executed', ok: false },
         baselineHasData: false,
         baselineLabel: 'empty database',
         candidatesTested: 0,
@@ -178,6 +185,10 @@ export default function App() {
   }, [run]);
 
   const restoreEntry = useCallback((entry: JournalEntry) => {
+    if (status === 'running') {
+      setNotice('Finish or cancel the current analysis before restoring a journal run.');
+      return;
+    }
     setSchema(entry.snapshot.schemaSql);
     setMigration(entry.snapshot.migrationSql);
     setSeedText(String(entry.snapshot.seed));
@@ -188,7 +199,7 @@ export default function App() {
     setResult(entry.result);
     setCatalogNo(entry.catalogNo);
     setStatus('done');
-  }, []);
+  }, [status]);
 
   const importSql = useCallback((setter: (v: string) => void) => {
     return (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -261,19 +272,74 @@ export default function App() {
       </header>
 
       <main id="top">
-        <section className="hero">
-          <h1>
-            Find the data that breaks your migration{' '}
-            <span className="hero-accent">before your customers do.</span>
-          </h1>
-          <p className="hero-sub">
-            Paste your PostgreSQL schema and a proposed migration. MigrationWitness generates
-            candidate records, proves they satisfy your current schema, and runs the migration
-            against them in a real PostgreSQL engine — in this browser tab. Only a failure that
-            reproduces in a fresh database is called verified.
-          </p>
+        <section className="entry">
+          <div className="entry-copy">
+            <h1>
+              Find the data that breaks your migration{' '}
+              <span className="hero-accent">before your customers do.</span>
+            </h1>
+            <p className="entry-sub">
+              Records that are valid under your current schema — proven, by executing real
+              PostgreSQL twice in fresh databases, to break your migration. All in this tab.
+            </p>
+            <div className="entry-actions">
+              <button
+                type="button"
+                className="run-btn entry-run"
+                disabled={status === 'running'}
+                onClick={() => {
+                  const ex = EXAMPLES[0];
+                  const isDemoInputs = schema === ex.schema && migration === ex.migration;
+                  const target = isDemoInputs ? { schemaSql: ex.schema, migrationSql: ex.migration, exampleId: ex.id } : undefined;
+                  if (isDemoInputs && exampleId !== ex.id) selectExample(ex);
+                  document.getElementById('workspace')?.scrollIntoView({ block: 'start' });
+                  void run(target);
+                }}
+              >
+                {schema === EXAMPLES[0].schema && migration === EXAMPLES[0].migration
+                  ? 'Run the live demonstration'
+                  : 'Run analysis on your SQL'}
+              </button>
+              <a className="entry-link" href="#how">How verification works</a>
+            </div>
+            <p className="entry-note mono">No account · No production data · Your SQL never leaves this tab</p>
+          </div>
+          <div className="entry-preview" aria-label="Illustrative preview of a verification run">
+            <div className="entry-preview-head">
+              <span className="mono">EXAMPLE — ILLUSTRATIVE PREVIEW</span>
+              <span className="mono entry-preview-run">RUN IT LIVE BELOW ↓</span>
+            </div>
+            <ol className="entry-steps">
+              <li>
+                <span className="entry-step-no mono">01</span>
+                <div>
+                  <p className="entry-step-title">Migration on an empty table <span className="entry-ok">succeeds</span></p>
+                  <code>CREATE UNIQUE INDEX … ON users (LOWER(email));</code>
+                </div>
+              </li>
+              <li>
+                <span className="entry-step-no mono">02</span>
+                <div>
+                  <p className="entry-step-title">Two records the current schema accepts <span className="entry-ok">valid</span></p>
+                  <code>'Ali@example.com' · 'ali@example.com'</code>
+                </div>
+              </li>
+              <li>
+                <span className="entry-step-no mono">03</span>
+                <div>
+                  <p className="entry-step-title">Same migration, with those records <span className="entry-fail">fails</span></p>
+                  <code className="entry-err">SQLSTATE 23505 — could not create unique index</code>
+                </div>
+              </li>
+            </ol>
+          </div>
         </section>
 
+        <nav className="mobile-subnav" aria-label="Workspace sections">
+          <a href="#workspace">Inputs</a>
+          <a href="#results">Results</a>
+          <a href="#examples">Examples</a>
+        </nav>
         <div className="workspace" id="workspace">
           <div className="left-pane">
             <section aria-label="Examples" id="examples">
@@ -332,10 +398,8 @@ export default function App() {
                   <span className="step-num">1</span> Existing schema
                 </h2>
                 <span className="editor-actions">
-                  <label className="mini-btn file-btn">
-                    Import .sql
-                    <input type="file" accept=".sql,text/plain" hidden onChange={importSql(editingSchema)} aria-label="Import schema from a .sql file" />
-                  </label>
+                  <button type="button" className="mini-btn" onClick={() => schemaFileRef.current?.click()}>Import .sql</button>
+                  <input ref={schemaFileRef} type="file" accept=".sql,text/plain" hidden onChange={importSql(editingSchema)} aria-label="Import schema from a .sql file" />
                   {activeExample && (
                     <button type="button" className="mini-btn" onClick={() => setSchema(activeExample.schema)}>Reset</button>
                   )}
@@ -352,10 +416,8 @@ export default function App() {
                   <span className="step-num">2</span> Proposed migration
                 </h2>
                 <span className="editor-actions">
-                  <label className="mini-btn file-btn">
-                    Import .sql
-                    <input type="file" accept=".sql,text/plain" hidden onChange={importSql(editingMigration)} aria-label="Import migration from a .sql file" />
-                  </label>
+                  <button type="button" className="mini-btn" onClick={() => migrationFileRef.current?.click()}>Import .sql</button>
+                  <input ref={migrationFileRef} type="file" accept=".sql,text/plain" hidden onChange={importSql(editingMigration)} aria-label="Import migration from a .sql file" />
                   {activeExample && (
                     <button type="button" className="mini-btn" onClick={() => setMigration(activeExample.migration)}>Reset</button>
                   )}
@@ -416,7 +478,7 @@ export default function App() {
             </div>
           </div>
 
-          <div className="right-pane">
+          <div className="right-pane" id="results">
             <Results
               status={status}
               result={result}

@@ -282,7 +282,6 @@ export default function Results({ status, result, progress, elapsedMs, snapshot,
 
   return (
     <section className="results-panel" aria-label="Results">
-      <CustodyRail status={status} progress={progress} result={result} />
       {isStale && (
         <p className="stale-banner" role="alert">
           Stale result — the inputs have changed since this run. This verdict describes the SQL snapshot it was run on, not the current editor contents. Run again to verify the current SQL.
@@ -302,24 +301,30 @@ export default function Results({ status, result, progress, elapsedMs, snapshot,
         </div>
       </div>
 
-      <div className="empty-vs">
-        <div className={`ev-card ${result.emptyDb.ok ? 'ok' : 'bad'}`}>
-          <p className="micro-label">Baseline: {result.baselineLabel}</p>
-          <p className="ev-state">{result.emptyDb.ok ? 'Migration succeeds' : 'Migration fails'}</p>
-          <p className="ev-note">{result.emptyDb.ok ? 'No generated rows involved.' : 'Fails before generated data is introduced.'}</p>
+      <div className="evidence-seq" aria-label="Evidence sequence">
+        <div className="evidence-step">
+          <span className="micro-label">Baseline · {result.baselineLabel}</span>
+          <span className={`evidence-state ${result.emptyDb.status === 'passed' ? 'ok' : result.emptyDb.status === 'failed' ? 'bad' : 'neutral'}`}>
+            {result.emptyDb.status === 'passed' && 'Migration passes'}
+            {result.emptyDb.status === 'failed' && 'Migration fails'}
+            {result.emptyDb.status === 'not-executed' && 'Not executed'}
+            {result.emptyDb.status === 'interrupted' && 'Interrupted'}
+            {result.emptyDb.status === 'unknown' && 'Unknown'}
+          </span>
         </div>
-        <div className={`ev-card ${ce ? 'bad' : result.outcome === 'no-counterexample' ? 'neutral' : 'neutral'}`}>
-          <p className="micro-label">With generated data</p>
-          <p className="ev-state">{ce ? 'Migration fails' : result.outcome === 'no-counterexample' ? 'No break found' : '—'}</p>
-          <p className="ev-note">
-            {ce
-              ? `${ce.rows.length} valid record(s) in ${ce.affectedTables.join(', ')} — independently re-verified in two fresh databases.`
-              : result.outcome === 'no-counterexample'
-                ? `${stats.validDatasets} valid dataset(s) executed the migration; none broke it.`
-                : result.outcome === 'inconclusive'
-                  ? `0 valid datasets survived the original schema (${stats.rejectedBySchema} rejected).`
-                  : 'See error below.'}
-          </p>
+        <span className="evidence-arrow" aria-hidden="true">→</span>
+        <div className="evidence-step">
+          <span className="micro-label">Generated records</span>
+          <span className={`evidence-state ${ce ? 'ok' : 'neutral'}`}>
+            {ce ? `${ce.rows.length} valid record${ce.rows.length === 1 ? '' : 's'}` : `${stats.validDatasets} valid dataset${stats.validDatasets === 1 ? '' : 's'}`}
+          </span>
+        </div>
+        <span className="evidence-arrow" aria-hidden="true">→</span>
+        <div className="evidence-step">
+          <span className="micro-label">Migration with data</span>
+          <span className={`evidence-state ${ce ? 'bad' : 'neutral'}`}>
+            {ce ? `Fails${ce.migrationError.code ? ` · ${ce.migrationError.code}` : ''}` : result.outcome === 'no-counterexample' ? 'No break found' : '—'}
+          </span>
         </div>
       </div>
 
@@ -329,7 +334,6 @@ export default function Results({ status, result, progress, elapsedMs, snapshot,
             <h3>
               Counterexample rows <span className="section-note">explicitly inserted values · locally minimized · grouped by table</span>
             </h3>
-            <p className="explanation">{ce.explanation}</p>
             {groupedRows.map((g) => (
               <div key={g.table} className="rows-group">
                 <p className="rows-group-title mono">{g.table} <span>({g.rows.length} record{g.rows.length === 1 ? '' : 's'})</span></p>
@@ -380,6 +384,7 @@ export default function Results({ status, result, progress, elapsedMs, snapshot,
 
           <div className="result-section">
             <ErrorBlock error={ce.migrationError} label="PostgreSQL response — with the generated data (fresh-database verification)" />
+            <p className="explanation explanation-below">{ce.explanation}</p>
           </div>
 
           <div className="result-section">
@@ -406,11 +411,20 @@ export default function Results({ status, result, progress, elapsedMs, snapshot,
               </span>
             </div>
             <pre className="repro-sql" tabIndex={0}>{ce.reproductionSql}</pre>
-            <p className="repro-note">Run it top to bottom against any PostgreSQL ≥ 14: the inserts succeed under the original schema, the migration then fails with the error above. Verified by MigrationWitness in a fresh database{result.postgresVersion ? ` (PostgreSQL ${result.postgresVersion})` : ''}.</p>
+            <p className="repro-note">Run it top to bottom against any PostgreSQL ≥ 14: the inserts succeed under the original schema, the migration then fails with the error above. Verified by MigrationWitness in two fresh databases{result.postgresVersion ? ` (PostgreSQL ${result.postgresVersion})` : ''}.</p>
           </div>
         </>
       )}
 
+      {!ce && (
+        <div className="export-row export-row-visible">
+          <span className="micro-label">Export this result</span>
+          <span className="repro-actions">
+            <button type="button" className="mini-btn" onClick={exportJson}>Download JSON</button>
+            <button type="button" className="mini-btn" onClick={exportMarkdown}>Download Markdown</button>
+          </span>
+        </div>
+      )}
       {result.outcome !== 'counterexample-found' && (
         <div className="result-section">
           {(result.schemaError || result.emptyDb.error || result.firstRejection) && (
@@ -446,6 +460,8 @@ export default function Results({ status, result, progress, elapsedMs, snapshot,
         </div>
       )}
 
+      <details className="diagnostics">
+        <summary>Search ledger &amp; diagnostics</summary>
       <div className="result-section">
         <h3>Search ledger</h3>
         <dl className="stats-grid mono">
@@ -481,13 +497,7 @@ export default function Results({ status, result, progress, elapsedMs, snapshot,
       {result.notes.map((n) => (
         <p className="result-note" key={n}>{n}</p>
       ))}
-      <div className="export-row">
-        <span className="micro-label">Export this result</span>
-        <span className="repro-actions">
-          <button type="button" className="mini-btn" onClick={exportJson}>Download JSON</button>
-          <button type="button" className="mini-btn" onClick={exportMarkdown}>Download Markdown</button>
-        </span>
-      </div>
+      </details>
     </section>
   );
 }
@@ -523,7 +533,7 @@ function CustodyRail({ status, progress, result }: { status: Status; progress: P
       : specimenState === 'done' ? 'searched' : '',
     Migration:
       migrationState === 'active' ? (phase === 'empty' ? 'baseline…' : 'executing…')
-      : migrationState === 'done' && result ? (result.emptyDb.ok ? 'baseline passed' : 'baseline failed')
+      : migrationState === 'done' && result ? ((result.emptyDb.status ?? (result.emptyDb.ok ? 'passed' : 'failed')) === 'passed' ? 'baseline passed' : (result.emptyDb.status ?? '') === 'failed' ? 'baseline failed' : `baseline ${result.emptyDb.status ?? 'unknown'}`)
       : '',
     Verdict:
       verdictState === 'active' ? 'verifying…'

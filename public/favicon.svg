@@ -1,6 +1,11 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
-  <rect x="1.5" y="1.5" width="21" height="21" rx="5" stroke="#E6E9EC" stroke-width="1.6"/>
-  <rect x="1.5" y="1.5" width="21" height="21" rx="5" fill="#0E1113"/>
-  <path d="M5.5 12s2.3-3.9 6.5-3.9S18.5 12 18.5 12s-2.3 3.9-6.5 3.9S5.5 12 5.5 12Z" stroke="#E6E9EC" stroke-width="1.5"/>
-  <circle cx="12" cy="12" r="2.1" fill="#FF6B5E"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <rect width="32" height="32" fill="#0E1113"/>
+  <rect x="2.5" y="5.2" width="10.5" height="4.6" rx="1.4" fill="#E6E9EC"/>
+  <rect x="2.5" y="13.7" width="10.5" height="4.6" rx="1.4" fill="#E6E9EC"/>
+  <rect x="2.5" y="22.2" width="10.5" height="4.6" rx="1.4" fill="#E6E9EC"/>
+  <rect x="19.5" y="5.2" width="10.5" height="4.6" rx="1.4" fill="#E6E9EC"/>
+  <rect x="19.5" y="13.7" width="10.5" height="4.6" rx="1.4" fill="#FF6B5E"/>
+  <rect x="19.5" y="22.2" width="10.5" height="4.6" rx="1.4" fill="#E6E9EC"/>
+  <path d="M13.6 16H16.2" stroke="#E6E9EC" stroke-width="3" stroke-linecap="round"/>
+  <path d="M15.8 13.7L18 16l-2.2 2.3" stroke="#E6E9EC" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
 </svg>
