@@ -266,6 +266,26 @@
       "expectedOutcome": "no-counterexample",
       "expectedSqlstate": null,
       "verifiedNote": "Engine-verified: migration executes against generated data; no counterexample within budget. Function semantics remain opaque — bounded search, not a proof."
+    },
+    {
+      "id": "syn-015-statement-timeout",
+      "kind": "synthetic",
+      "title": "Statement timeout must not masquerade as a data failure",
+      "schema": "CREATE TABLE users (id SERIAL PRIMARY KEY, email TEXT NOT NULL);",
+      "migration": "SELECT pg_sleep(20);",
+      "expectedOutcome": "timeout",
+      "expectedSqlstate": null,
+      "note": "Deliberately challenging classification case: a sleeping migration must surface as timeout (engine deadline + watchdog), never a verified counterexample. NOTE: PGlite statement_timeout cannot interrupt pg_sleep (experimentally verified), so the engine deadline is the binding limit here — the case takes ~20-40s."
+    },
+    {
+      "id": "syn-016-deferred-fk-introduced",
+      "kind": "synthetic",
+      "title": "Migration introduces a DEFERRABLE FK over orphan rows",
+      "schema": "CREATE TABLE users (id SERIAL PRIMARY KEY, email TEXT NOT NULL);\nCREATE TABLE orders (id SERIAL PRIMARY KEY, user_id INT NOT NULL);",
+      "migration": "ALTER TABLE orders ADD CONSTRAINT orders_user_fk FOREIGN KEY (user_id) REFERENCES users(id) DEFERRABLE INITIALLY DEFERRED;",
+      "expectedOutcome": "counterexample-found",
+      "expectedSqlstate": "23503",
+      "note": "Adding the FK validates existing rows at DDL time even though it is DEFERRABLE INITIALLY DEFERRED for later DML; orphan orders break it."
     }
   ]
 }

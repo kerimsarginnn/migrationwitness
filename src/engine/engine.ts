@@ -22,6 +22,33 @@ interface TrialOutcome {
   migrationError?: PgErrorInfo;
 }
 
+/**
+ * SQLSTATEs that mean "execution was interrupted / resource-limited", never
+ * "the data violates a constraint". 57014 = query_canceled (statement_timeout
+ * or admin cancel), 55P03 = lock_not_available, 53300 = too_many_connections,
+ * 53400 = configuration_limit_exceeded, 57000-series operator intervention.
+ */
+export const RESOURCE_CODES = new Set(['57014', '55P03', '53300', '53400']);
+export function isResourceFailure(err: PgErrorInfo | undefined): boolean {
+  return !!err && err.code !== undefined && RESOURCE_CODES.has(err.code);
+}
+
+/**
+ * Stable identity of a failure mechanism: SQLSTATE + structural fields +
+ * which migration statement failed. Repeated verification must reproduce
+ * the SAME fingerprint — merely failing twice is not enough.
+ */
+export function failureFingerprint(err: PgErrorInfo, statementIndex?: number): string {
+  return [
+    err.code ?? '',
+    err.constraint ?? '',
+    err.schema ?? '',
+    err.table ?? '',
+    err.column ?? '',
+    statementIndex === undefined ? '' : String(statementIndex),
+  ].join('|');
+}
+
 function freshStats(): SearchStats {
   return {
     generated: 0,
@@ -47,24 +74,47 @@ export function schemaHasData(schemaSql: string): boolean {
  * Derive the failure category from the actual PostgreSQL error.
  * This — not the generator hint — is what the UI presents as the cause.
  */
-export function categorizeError(err: PgErrorInfo): { category: string; title: string; cause: string } {
+export function categorizeError(err: PgErrorInfo, failingStatement?: string): { category: string; title: string; cause: string } {
   const where = [err.schema, err.table].filter(Boolean).join('.');
   const col = err.column ? `column "${err.column}"` : undefined;
   const target = [where, col].filter(Boolean).join(' ') || 'the target table';
   switch (err.code) {
-    case '23502':
-      if (/contains null values/i.test(err.message)) {
+    case '23502': {
+      // Two different mechanisms share 23502. Attribute only with evidence:
+      // the failing statement text and/or the verbatim message shape.
+      const stmt = failingStatement ?? '';
+      const addsColumn = /\badd\s+column\b/i.test(stmt);
+      const setsNotNull = /set\s+not\s+null/i.test(stmt);
+      // Message shape wins for multi-action ALTERs (both clauses present):
+      // SET NOT NULL reports a violated constraint; ADD COLUMN ... NOT NULL
+      // without a default reports "contains null values".
+      if (setsNotNull && /violates not-null constraint/i.test(err.message)) {
+        return {
+          category: 'not-null-violation',
+          title: 'Existing NULLs break the new NOT NULL constraint',
+          cause: `PostgreSQL rejected the migration because ${col ?? 'a column'} on ${where || 'the table'} contains NULL values (SQLSTATE 23502${err.constraint ? `, constraint "${err.constraint}"` : ''}).`,
+        };
+      }
+      if (addsColumn) {
         return {
           category: 'not-null-violation',
           title: 'Existing rows break a new NOT NULL column without a default',
-          cause: `PostgreSQL rejected the migration because the table already has rows and the new NOT NULL column has no default value for them: ${err.message} (SQLSTATE 23502).`,
+          cause: `PostgreSQL rejected the migration statement "${stmt.trim().slice(0, 120)}" because the table already has rows and the new NOT NULL column has no default value for them: ${err.message} (SQLSTATE 23502).`,
+        };
+      }
+      if (setsNotNull || /violates not-null constraint/i.test(err.message)) {
+        return {
+          category: 'not-null-violation',
+          title: 'Existing NULLs break the new NOT NULL constraint',
+          cause: `PostgreSQL rejected the migration because ${col ?? 'a column'} on ${where || 'the table'} contains NULL values (SQLSTATE 23502${err.constraint ? `, constraint "${err.constraint}"` : ''}).`,
         };
       }
       return {
         category: 'not-null-violation',
-        title: 'Existing NULLs break the new NOT NULL constraint',
-        cause: `PostgreSQL rejected the migration because ${col ?? 'a column'} on ${where || 'the table'} contains NULL values (SQLSTATE 23502${err.constraint ? `, constraint "${err.constraint}"` : ''}).`,
+        title: 'Existing data breaks a NOT NULL requirement',
+        cause: `PostgreSQL rejected the migration with a NOT NULL violation against the generated data: ${err.message} (SQLSTATE 23502). The exact statement is shown in the reproduction SQL.`,
       };
+    }
     case '23505':
       return {
         category: 'unique-violation',
@@ -155,8 +205,8 @@ export async function analyze(
     : 48;
   const seed = req.seed ?? 42;
   const stats = freshStats();
-  const baselineHasData = schemaHasData(req.schemaSql ?? '');
-  const baselineLabel = baselineHasData
+  let baselineHasData = schemaHasData(req.schemaSql ?? '');
+  let baselineLabel = baselineHasData
     ? 'baseline from schema input (contains data statements)'
     : 'empty database';
 
@@ -173,7 +223,7 @@ export async function analyze(
       outcome,
       title,
       summary,
-      emptyDb: extra.emptyDb ?? { ok: false },
+      emptyDb: extra.emptyDb ?? { status: 'not-executed', ok: false },
       baselineHasData,
       baselineLabel,
       candidatesTested: stats.validDatasets,
@@ -257,6 +307,28 @@ export async function analyze(
     await closeDb();
     return finish('worker-failed', 'Schema introspection failed', `Could not read schema metadata from PostgreSQL: ${toPgError(err).message}. This is an internal failure, not a verdict on your migration.`, { postgresVersion, targetedHints });
   }
+  // Baseline truth from the database itself, not regex over the input:
+  // count actual rows the schema script produced (covers CTAS, function
+  // seeds, INSERTs). Falls back to the regex heuristic on any failure.
+  try {
+    const countSql = meta.tables
+      .map((t) => {
+        const q = `${quoteIdent(t.schema)}.${quoteIdent(t.name)}`;
+        return `SELECT count(*)::int AS c FROM ${q}`;
+      })
+      .join(' UNION ALL ');
+    if (countSql) {
+      const rows = await db.query<{ c: number }>(countSql);
+      const total = rows.reduce((acc, r) => acc + Number(r.c || 0), 0);
+      baselineHasData = total > 0;
+      baselineLabel = baselineHasData
+        ? 'baseline from schema input (contains data)'
+        : 'empty database';
+    }
+  } catch {
+    // keep regex-derived label
+  }
+
   if (meta.tables.length === 0) {
     await closeDb();
     return finish('invalid-schema', 'Schema defines no tables', 'No tables were found after applying the schema. MigrationWitness needs at least one table to generate data for.', {
@@ -364,56 +436,103 @@ export async function analyze(
 
   /**
    * Fresh-database end-to-end verification of a minimized fixture.
-   * Runs the baseline check AND the fixture check TWICE in independent
-   * databases (guards against nondeterministic migrations/triggers
-   * passing/failing by chance), replaying schema and migration
-   * statement-by-statement so semantics match running the exported
-   * reproduction script top-to-bottom.
+   * Baseline and fixture checks each run TWICE in independent databases,
+   * replaying schema and migration statement-by-statement (matching the
+   * exported reproduction contract). The two fixture failures must share
+   * the same failure fingerprint (SQLSTATE|constraint|schema|table|
+   * column|statement-index) — merely failing twice is not accepted.
+   * Resource-limit failures (57014 etc.) are never treated as verified.
    */
-  const verifyFresh = async (statements: string[]): Promise<{ ok: boolean; baselineOk: boolean; error?: PgErrorInfo }> => {
-    const execScript = async (adapter: DbAdapter, script: string) => {
-      for (const stmt of splitStatements(script)) await adapter.exec(stmt);
-    };
-    const baselinePasses = async (): Promise<boolean> => {
+  interface VerifyOutcome {
+    ok: boolean;
+    baselineOk: boolean;
+    error?: PgErrorInfo;
+    fingerprint?: string;
+    failingStatement?: string;
+    fingerprintMismatch?: boolean;
+    resourceError?: PgErrorInfo;
+  }
+
+  const execScriptTracked = async (
+    adapter: DbAdapter,
+    script: string,
+  ): Promise<{ failedAt: number; error: PgErrorInfo }> => {
+    const stmts = splitStatements(script);
+    for (let i = 0; i < stmts.length; i++) {
+      try {
+        await adapter.exec(stmts[i]);
+      } catch (err) {
+        return { failedAt: i, error: toPgError(err) };
+      }
+    }
+    return { failedAt: -1, error: undefined as unknown as PgErrorInfo };
+  };
+
+  const verifyFresh = async (statements: string[]): Promise<VerifyOutcome> => {
+    const migrationStmts = splitStatements(req.migrationSql);
+    const baselinePasses = async (): Promise<{ ok: boolean; resourceError?: PgErrorInfo }> => {
       stats.finalVerificationAttempts++;
       const base = await dbFactory();
       try {
         await armStatementTimeout(base);
-        await execScript(base, req.schemaSql);
-        await execScript(base, req.migrationSql);
-        return true;
+        const r = await execScriptTracked(base, req.schemaSql);
+        if (r.failedAt >= 0) return { ok: false };
+        const m = await execScriptTracked(base, req.migrationSql);
+        if (m.failedAt >= 0) {
+          return { ok: false, resourceError: isResourceFailure(m.error) ? m.error : undefined };
+        }
+        return { ok: true };
       } catch {
-        return false;
+        return { ok: false };
       } finally {
         await base.close().catch(() => undefined);
       }
     };
-    const fixtureFails = async (): Promise<{ failed: boolean; error?: PgErrorInfo }> => {
+    const fixtureFails = async (): Promise<{ failed: boolean; error?: PgErrorInfo; fingerprint?: string; failingStatement?: string }> => {
       stats.finalVerificationAttempts++;
       const fresh = await dbFactory();
       try {
         await armStatementTimeout(fresh);
-        await execScript(fresh, req.schemaSql);
-        for (const s of statements) await fresh.exec(s);
-        await fresh.exec('SET CONSTRAINTS ALL IMMEDIATE');
+        const r = await execScriptTracked(fresh, req.schemaSql);
+        if (r.failedAt >= 0) return { failed: false };
         try {
-          await execScript(fresh, req.migrationSql);
+          for (const stmt of statements) await fresh.exec(stmt);
+          await fresh.exec('SET CONSTRAINTS ALL IMMEDIATE');
+        } catch {
+          // Fixture not valid under replay semantics (e.g. deferred FK
+          // enforced at autocommit) — not a verification infrastructure
+          // failure; the fixture simply does not reproduce as verified.
           return { failed: false };
-        } catch (err) {
-          return { failed: true, error: toPgError(err) };
         }
+        const m = await execScriptTracked(fresh, req.migrationSql);
+        if (m.failedAt < 0) return { failed: false };
+        return {
+          failed: true,
+          error: m.error,
+          fingerprint: failureFingerprint(m.error, m.failedAt),
+          failingStatement: migrationStmts[m.failedAt],
+        };
       } finally {
         await fresh.close().catch(() => undefined);
       }
     };
 
-    const baselineOk = (await baselinePasses()) && (await baselinePasses());
-    if (!baselineOk) return { ok: false, baselineOk: false };
+    const b1 = await baselinePasses();
+    if (b1.resourceError) return { ok: false, baselineOk: false, resourceError: b1.resourceError };
+    if (!b1.ok) return { ok: false, baselineOk: false };
+    const b2 = await baselinePasses();
+    if (b2.resourceError) return { ok: false, baselineOk: false, resourceError: b2.resourceError };
+    if (!b2.ok) return { ok: false, baselineOk: false };
     const first = await fixtureFails();
-    if (!first.failed) return { ok: false, baselineOk: true };
+    if (!first.failed || !first.error) return { ok: false, baselineOk: true };
+    if (isResourceFailure(first.error)) return { ok: false, baselineOk: true, resourceError: first.error };
     const second = await fixtureFails();
-    if (!second.failed) return { ok: false, baselineOk: true };
-    return { ok: true, baselineOk: true, error: first.error };
+    if (!second.failed || !second.error) return { ok: false, baselineOk: true };
+    if (isResourceFailure(second.error)) return { ok: false, baselineOk: true, resourceError: second.error };
+    if (first.fingerprint !== second.fingerprint) {
+      return { ok: false, baselineOk: true, fingerprintMismatch: true, error: first.error, fingerprint: first.fingerprint };
+    }
+    return { ok: true, baselineOk: true, error: first.error, fingerprint: first.fingerprint, failingStatement: first.failingStatement };
   };
 
   // ---- Baseline migration test ----
@@ -421,9 +540,21 @@ export async function analyze(
   let emptyDb: AnalysisResult['emptyDb'];
   try {
     const r = await trial([]);
-    emptyDb = r.migrationError ? { ok: false, error: r.migrationError } : { ok: true };
+    emptyDb = r.migrationError
+      ? { status: isResourceFailure(r.migrationError) ? 'interrupted' : 'failed', ok: false, error: r.migrationError }
+      : { status: 'passed', ok: true };
   } catch (err) {
-    emptyDb = { ok: false, error: toPgError(err) };
+    const e = toPgError(err);
+    emptyDb = { status: isResourceFailure(e) ? 'interrupted' : 'failed', ok: false, error: e };
+  }
+  if (emptyDb.status === 'interrupted') {
+    await closeDb();
+    return finish(
+      'timeout',
+      'Baseline execution hit a resource limit',
+      `The migration was interrupted by an execution limit (SQLSTATE ${emptyDb.error?.code}) against the baseline — for example the per-statement timeout. That is a performance observation, not a data-integrity verdict: no counterexample claim is made. Try a smaller migration or schema.`,
+      { emptyDb, postgresVersion, targetedHints, notes },
+    );
   }
   if (!emptyDb.ok) {
     await closeDb();
@@ -485,6 +616,15 @@ export async function analyze(
       if (!firstRejection && r.insertError) firstRejection = r.insertError;
       continue;
     }
+    if (r.migrationError && isResourceFailure(r.migrationError)) {
+      await closeDb();
+      return finish(
+        'timeout',
+        'Execution limit reached during search',
+        `A candidate trial was interrupted by an execution limit (SQLSTATE ${r.migrationError.code}: ${r.migrationError.message}) instead of failing on data integrity. Timeout is not a verified counterexample — no claim is made. The offending trial may indicate a performance problem worth investigating separately.`,
+        { emptyDb, postgresVersion, targetedHints, notes, firstRejection },
+      );
+    }
     stats.validDatasets++;
     stats.migrationExecutions++;
     if (r.migrationError) {
@@ -545,7 +685,7 @@ export async function analyze(
 
   // ---- Mandatory fresh-database final verification ----
   progress('verify', 'Independently verifying the fixture in a fresh database…');
-  let verification: { ok: boolean; baselineOk: boolean; error?: PgErrorInfo };
+  let verification: VerifyOutcome;
   try {
     verification = await verifyFresh(statements);
   } catch (err) {
@@ -554,12 +694,34 @@ export async function analyze(
       finalVerification: { performed: true, ok: false },
     });
   }
+  if (verification.resourceError) {
+    return finish(
+      'timeout',
+      'Verification hit an execution limit',
+      `Fresh-database verification was interrupted by a resource limit (SQLSTATE ${verification.resourceError.code}: ${verification.resourceError.message}). An interrupted statement is not a verified data-dependent failure, so no counterexample is claimed.`,
+      {
+        emptyDb, postgresVersion, targetedHints, notes, firstRejection,
+        finalVerification: { performed: true, ok: false },
+      },
+    );
+  }
+  if (verification.fingerprintMismatch) {
+    return finish(
+      'inconclusive',
+      'Failure could not be reproduced consistently',
+      `The fixture failed in two fresh databases, but with different failure fingerprints (${verification.fingerprint ?? 'mismatch'}), so the failures may be unrelated (nondeterministic migration, volatile functions, or session-coupled behaviour). No verified counterexample is claimed.`,
+      {
+        emptyDb, postgresVersion, targetedHints, notes, firstRejection,
+        finalVerification: { performed: true, ok: false },
+      },
+    );
+  }
   if (!verification.ok || !verification.error) {
     return finish(
       'inconclusive',
       'Candidate failure could not be independently reproduced',
       verification.baselineOk
-        ? 'The search found data that appeared to break the migration, but in a fresh database the minimized fixture did not reproduce the failure (it may have depended on state left behind by earlier trials, such as sequence values). No verified counterexample is claimed — this is inconclusive, not a pass.'
+        ? 'The search found data that appeared to break the migration, but in a fresh database the minimized fixture did not reproduce the failure (it may have depended on execution state that differs between search trials and independent replay: sequences, session settings, or statement semantics such as SET LOCAL). No verified counterexample is claimed — this is inconclusive, not a pass.'
         : 'In a fresh database the migration no longer succeeds on the baseline alone, so the failure cannot be attributed to generated data. No verified counterexample is claimed.',
       {
         emptyDb, postgresVersion, targetedHints, notes, firstRejection,
@@ -568,14 +730,40 @@ export async function analyze(
     );
   }
 
+  // Volatile/nondeterministic constructs -- in the migration OR hidden in
+  // schema-defined functions/triggers -- and session coupling
+  // (set_config, advisory locks, temp tables) undermine any determinism
+  // claim: even two matching fingerprints can coincide, and stored rows
+  // may not be the cause.
+  const combinedSql = stripComments(`${req.schemaSql}\n${req.migrationSql}`);
+  const volatileMatch =
+    combinedSql.match(
+      /\b(random|setseed|clock_timestamp|timeofday|txid_current|nextval|setval|pg_sleep|set_config|pg_advisory_lock)\s*\(/i,
+    ) ?? combinedSql.match(/\bcreate\s+(global\s+|local\s+)?temp\b/i);
+  if (volatileMatch) {
+    return finish(
+      'inconclusive',
+      'Volatile or session-coupled SQL — determinism not established',
+      `The fixture failed twice in fresh databases, but the analyzed SQL uses ${volatileMatch[0]} (possibly inside a schema-defined function or trigger). Repeated execution cannot prove determinism for volatile constructs, and session-coupled side effects mean stored rows may not be the cause. No verified counterexample is claimed. Remove or pin the volatile/session construct, then re-run.`,
+      {
+        emptyDb, postgresVersion, targetedHints, notes, firstRejection,
+        finalVerification: { performed: true, ok: true },
+      },
+    );
+  }
+
   const verifiedError = verification.error;
-  const { category, title, cause } = categorizeError(verifiedError);
-  const affected = [...new Set(rows.map((r) => r.table))];
+  const { category, title, cause } = categorizeError(verifiedError, verification.failingStatement);
+  const affected = [...new Set([...rows.map((r) => r.table), ...(verifiedError.table ? [verifiedError.table] : [])])];
   const reproductionSql = [
-    '-- MigrationWitness reproduction fixture (independently verified in a fresh database)',
+    '-- MigrationWitness reproduction fixture (independently verified in two fresh databases)',
     `-- Engine ${ENGINE_VERSION}${postgresVersion ? `, PostgreSQL ${postgresVersion}` : ''}, seed ${seed}.`,
     `-- Inserts are accepted by the original schema (deferred constraints checked);`,
     `-- the migration then fails with SQLSTATE ${verifiedError.code ?? '?'}: ${verifiedError.message}`,
+    '-- Replay contract: execute statements sequentially in autocommit mode',
+    '-- (e.g. psql -f WITHOUT wrapping everything in one transaction),',
+    '-- top to bottom. Transaction-control migrations (BEGIN/COMMIT) keep',
+    '-- their own semantics. Failure fingerprint must match the result.',
     '',
     '-- 1) Original schema',
     req.schemaSql.trim(),
@@ -620,6 +808,7 @@ export async function analyze(
           ) as Record<string, string | null>,
         })),
         migrationError: verifiedError,
+        failureFingerprint: verification.fingerprint,
         reproductionSql,
       },
     },

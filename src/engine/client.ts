@@ -33,7 +33,7 @@ export function syntheticResult(
     outcome,
     title,
     summary,
-    emptyDb: { ok: false },
+    emptyDb: { status: 'not-executed', ok: false },
     baselineHasData: false,
     baselineLabel: 'empty database',
     candidatesTested: 0,

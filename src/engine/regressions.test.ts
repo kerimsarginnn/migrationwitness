@@ -171,3 +171,87 @@ describe('schema-aware generation regressions', () => {
     expect(r.outcome).toBe('counterexample-found');
   }, 120_000);
 });
+
+describe('round-3 classification regressions', () => {
+  it('volatile migrations are downgraded to inconclusive even when failures match', async () => {
+    const r = await run(
+      `CREATE TABLE users (id SERIAL PRIMARY KEY, email TEXT UNIQUE NOT NULL);`,
+      `CREATE TABLE probe AS SELECT random() AS r;
+       CREATE UNIQUE INDEX users_email_lower_idx ON users (LOWER(email));`,
+    );
+    expect(r.outcome).toBe('inconclusive');
+    expect(r.title).toContain('Volatile');
+  }, 180_000);
+
+  it('a sleeping migration surfaces as timeout, not a data failure', async () => {
+    // PGlite cannot interrupt pg_sleep via statement_timeout (verified
+    // experimentally), so the engine deadline is the binding limit:
+    // baseline passes after 20s, the deadline then stops the search.
+    const r = await analyze(
+      {
+        schemaSql: `CREATE TABLE users (id SERIAL PRIMARY KEY, email TEXT NOT NULL);`,
+        migrationSql: `SELECT pg_sleep(20);`,
+        budget: 8,
+        seed: 42,
+        deadlineMs: 30_000,
+      },
+      factory,
+    );
+    expect(r.outcome).toBe('timeout');
+    expect(r.counterexample).toBeUndefined();
+  }, 180_000);
+
+  it('ADD COLUMN NOT NULL attribution uses the failing statement', async () => {
+    const r = await run(
+      `CREATE TABLE users (id SERIAL PRIMARY KEY, email TEXT NOT NULL);`,
+      `ALTER TABLE users ADD COLUMN status TEXT NOT NULL;`,
+    );
+    expect(r.outcome).toBe('counterexample-found');
+    expect(r.counterexample?.title).toContain('new NOT NULL column');
+  }, 180_000);
+
+  it('baseline label reflects actual rows from CREATE TABLE AS', async () => {
+    const r = await run(
+      `CREATE TABLE seed AS SELECT 1 AS id, 'a@x.com' AS email;
+       CREATE TABLE users (id SERIAL PRIMARY KEY, email TEXT UNIQUE NOT NULL);
+       INSERT INTO users (email) SELECT email FROM seed;`,
+      `CREATE UNIQUE INDEX users_email_lower_idx ON users (LOWER(email));`,
+    );
+    // Baseline already contains data; label must not claim "empty database".
+    expect(r.baselineLabel).not.toBe('empty database');
+  }, 180_000);
+});
+
+describe('adversarial round-3 regressions (WSD A1c/A5/A6)', () => {
+  it('A1c: volatile hidden in a schema function is downgraded, never verified', async () => {
+    const r = await run(
+      `CREATE TABLE t (v TEXT);
+       CREATE FUNCTION flaky() RETURNS boolean LANGUAGE sql AS $$ SELECT random() < 0.9 $$;`,
+      `DO $$BEGIN IF EXISTS (SELECT 1 FROM t) AND flaky() THEN RAISE EXCEPTION 'boom' USING ERRCODE = '23514'; END IF; END$$;`,
+      32,
+    );
+    expect(r.outcome).not.toBe('counterexample-found');
+  }, 180_000);
+
+  it('A5: trigger set_config session coupling is downgraded, never verified-false-cause', async () => {
+    const r = await run(
+      `CREATE TABLE t (v TEXT);
+       CREATE FUNCTION bump() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN PERFORM set_config('mw.bad', '1', false); RETURN NEW; END$$;
+       CREATE TRIGGER trg BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION bump();`,
+      `DO $$BEGIN IF current_setting('mw.bad', true) = '1' THEN RAISE EXCEPTION 'flag set' USING ERRCODE = '23514'; END IF; END$$;`,
+      32,
+    );
+    expect(r.outcome).toBe('inconclusive');
+    expect(r.title).toContain('Volatile');
+  }, 180_000);
+
+  it('A6: ALTER TABLE ONLY hint + literal CHECK violation are discovered', async () => {
+    const r = await run(
+      `CREATE SCHEMA app;
+       CREATE TABLE app.t (id INT PRIMARY KEY, v TEXT);`,
+      `ALTER TABLE ONLY app.t ADD CONSTRAINT ck CHECK (v <> 'secret-value');`,
+    );
+    expect(r.outcome).toBe('counterexample-found');
+    expect(r.counterexample?.migrationError.code).toBe('23514');
+  }, 180_000);
+});

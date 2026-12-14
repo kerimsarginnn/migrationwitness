@@ -107,7 +107,7 @@ export function parseHints(migrationSql: string): MigrationHint[] {
   };
 
   // ALTER TABLE t ALTER COLUMN c SET NOT NULL
-  for (const m of sql.matchAll(new RegExp(`alter\\s+table\\s+(?:if\\s+exists\\s+)?(?:${IDENT}\\.)?${IDENT}\\s+alter\\s+(?:column\\s+)?${IDENT}\\s+set\\s+not\\s+null`, 'gi'))) {
+  for (const m of sql.matchAll(new RegExp(`alter\\s+table\\s+(?:if\\s+exists\\s+)?(?:only\\s+)?(?:${IDENT}\\.)?${IDENT}\\s+alter\\s+(?:column\\s+)?${IDENT}\\s+set\\s+not\\s+null`, 'gi'))) {
     const table = normalizeIdent(m[2]);
     const col = normalizeIdent(m[3]);
     push({ kind: 'not-null', table, columns: [col], label: `SET NOT NULL on ${table}.${col}` });
@@ -137,7 +137,7 @@ export function parseHints(migrationSql: string): MigrationHint[] {
   }
 
   // ADD CONSTRAINT ... UNIQUE (cols) / ADD UNIQUE (cols) / ADD PRIMARY KEY (cols)
-  for (const m of sql.matchAll(new RegExp(`alter\\s+table\\s+(?:if\\s+exists\\s+)?(?:${IDENT}\\.)?${IDENT}[^;]*?\\badd\\s+(?:constraint\\s+${IDENT}\\s+)?(unique|primary\\s+key)\\s*\\(`, 'gi'))) {
+  for (const m of sql.matchAll(new RegExp(`alter\\s+table\\s+(?:if\\s+exists\\s+)?(?:only\\s+)?(?:${IDENT}\\.)?${IDENT}[^;]*?\\badd\\s+(?:constraint\\s+${IDENT}\\s+)?(unique|primary\\s+key)\\s*\\(`, 'gi'))) {
     const table = normalizeIdent(m[2]);
     const what = m[4].toLowerCase();
     const openIdx = sql.indexOf('(', m.index ?? 0);
@@ -153,7 +153,7 @@ export function parseHints(migrationSql: string): MigrationHint[] {
   }
 
   // ADD CONSTRAINT ... CHECK (expr)  and ADD CHECK (expr)
-  for (const m of sql.matchAll(new RegExp(`alter\\s+table\\s+(?:if\\s+exists\\s+)?(?:${IDENT}\\.)?${IDENT}[^;]*?\\badd\\s+(?:constraint\\s+${IDENT}\\s+)?check\\s*\\(`, 'gi'))) {
+  for (const m of sql.matchAll(new RegExp(`alter\\s+table\\s+(?:if\\s+exists\\s+)?(?:only\\s+)?(?:${IDENT}\\.)?${IDENT}[^;]*?\\badd\\s+(?:constraint\\s+${IDENT}\\s+)?check\\s*\\(`, 'gi'))) {
     const table = normalizeIdent(m[2]);
     const openIdx = sql.indexOf('(', m.index ?? 0);
     const expr = extractParenContent(sql, openIdx);
@@ -167,7 +167,7 @@ export function parseHints(migrationSql: string): MigrationHint[] {
   }
 
   // ALTER TABLE t ADD CONSTRAINT ... FOREIGN KEY (c) REFERENCES rt (rc)
-  for (const m of sql.matchAll(new RegExp(`alter\\s+table\\s+(?:if\\s+exists\\s+)?(?:${IDENT}\\.)?${IDENT}[^;]*?foreign\\s+key\\s*\\(([^)]+)\\)\\s*references\\s+(?:${IDENT}\\.)?${IDENT}`, 'gi'))) {
+  for (const m of sql.matchAll(new RegExp(`alter\\s+table\\s+(?:if\\s+exists\\s+)?(?:only\\s+)?(?:${IDENT}\\.)?${IDENT}[^;]*?foreign\\s+key\\s*\\(([^)]+)\\)\\s*references\\s+(?:${IDENT}\\.)?${IDENT}`, 'gi'))) {
     const table = normalizeIdent(m[2]);
     const cols = m[3].split(',').map((c) => normalizeIdent(c)).filter(Boolean);
     const refTable = normalizeIdent(m[5]);
@@ -175,7 +175,7 @@ export function parseHints(migrationSql: string): MigrationHint[] {
   }
 
   // ALTER TABLE t ALTER COLUMN c TYPE <newtype>
-  for (const m of sql.matchAll(new RegExp(`alter\\s+table\\s+(?:if\\s+exists\\s+)?(?:${IDENT}\\.)?${IDENT}\\s+alter\\s+(?:column\\s+)?${IDENT}\\s+(?:set\\s+data\\s+)?type\\s+([a-zA-Z]+(?:\\s*\\(\\s*[\\d\\s,]+\\s*\\))?)`, 'gi'))) {
+  for (const m of sql.matchAll(new RegExp(`alter\\s+table\\s+(?:if\\s+exists\\s+)?(?:only\\s+)?(?:${IDENT}\\.)?${IDENT}\\s+alter\\s+(?:column\\s+)?${IDENT}\\s+(?:set\\s+data\\s+)?type\\s+([a-zA-Z]+(?:\\s*\\(\\s*[\\d\\s,]+\\s*\\))?)`, 'gi'))) {
     const table = normalizeIdent(m[2]);
     const col = normalizeIdent(m[3]);
     const newType = m[4].trim();
@@ -190,7 +190,7 @@ export function parseHints(migrationSql: string): MigrationHint[] {
   }
 
   // ALTER TABLE t ADD COLUMN c <type> NOT NULL  (no DEFAULT)
-  for (const m of sql.matchAll(new RegExp(`alter\\s+table\\s+(?:if\\s+exists\\s+)?(?:${IDENT}\\.)?${IDENT}\\s+add\\s+(?:column\\s+)?${IDENT}\\s+[^;]*?\\bnot\\s+null\\b[^;]*`, 'gi'))) {
+  for (const m of sql.matchAll(new RegExp(`alter\\s+table\\s+(?:if\\s+exists\\s+)?(?:only\\s+)?(?:${IDENT}\\.)?${IDENT}\\s+add\\s+(?:column\\s+)?${IDENT}\\s+[^;]*?\\bnot\\s+null\\b[^;]*`, 'gi'))) {
     const stmt = m[0];
     if (/\bdefault\b/i.test(stmt)) continue;
     const table = normalizeIdent(m[2]);
@@ -259,6 +259,11 @@ export function checkViolation(expr: string | undefined): { column: string; valu
   // col <> '' / col != ''
   m = e.match(new RegExp(`${IDENT}\\s*(?:<>|!=)\\s*''`, 'i'));
   if (m) return { column: normalizeIdent(m[1]), value: '', note: `${normalizeIdent(m[1])} must not be empty` };
+  // col <> 'literal' / col != 'literal' -> the literal itself violates
+  m = e.match(new RegExp(`${IDENT}\\s*(?:<>|!=)\\s*'((?:[^']|'')*)'`, 'i'));
+  if (m) {
+    return { column: normalizeIdent(m[1]), value: m[2].replace(/''/g, "'"), note: `${normalizeIdent(m[1])} must differ from the literal` };
+  }
   // col IN (...)
   m = e.match(new RegExp(`${IDENT}\\s+in\\s*\\(([^)]+)\\)`, 'i'));
   if (m) {
@@ -289,7 +294,11 @@ export function needsFreshDatabase(migrationSql: string): boolean {
     /\bconcurrently\b/i.test(sql) ||
     /\bstart\s+transaction\b/i.test(sql) ||
     // Transaction-ending/control statements at statement boundaries
-    // (COMMIT, END, BEGIN) break rollback-trial isolation.
-    /(^|;)\s*(begin|commit|end)\b/i.test(sql)
+    // (BEGIN, COMMIT, END, ROLLBACK, ABORT) break rollback-trial isolation.
+    /(^|;)\s*(begin|commit|end|rollback|abort)\b/i.test(sql) ||
+    // SAVEPOINT / SET LOCAL only have meaning inside a transaction block;
+    // statement-by-statement replay would change their semantics.
+    /\bsavepoint\b/i.test(sql) ||
+    /\bset\s+(local|session)\b/i.test(sql)
   );
 }

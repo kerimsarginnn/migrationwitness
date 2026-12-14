@@ -352,9 +352,10 @@ export class CandidateGenerator {
     };
 
     const targetedTables = [...new Set(hints.map((h) => h.table))];
-    const tablesToProbe = targetedTables.length
-      ? targetedTables
-      : this.meta.tables.map((t) => qualifiedName(t));
+    // Targeted tables first, but always probe the remaining tables too:
+    // migrations often touch more tables than the regex hints capture.
+    const allQualified = this.meta.tables.map((t) => qualifiedName(t));
+    const tablesToProbe = [...targetedTables, ...allQualified.filter((q) => !targetedTables.includes(q))];
 
     // ---- Hint-directed candidates (tried first) ----
     for (const hint of hints) {
@@ -588,7 +589,9 @@ export class CandidateGenerator {
       }
     }
 
-    return out;
+    // Hard cap so generation stays bounded on very large schemas; hint-
+    // directed candidates were added first and survive truncation.
+    return out.length > 500 ? out.slice(0, 500) : out;
   }
 
   private boundaryPool(col: ColumnMeta): SqlValue[] {

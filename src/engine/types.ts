@@ -50,6 +50,8 @@ export interface Counterexample {
   rows: { table: string; values: Record<string, string | null> }[];
   migrationError: PgErrorInfo;
   reproductionSql: string;
+  /** Stable identity (SQLSTATE|constraint|schema|table|column|statement) repeated across fresh-DB verifications. */
+  failureFingerprint?: string;
 }
 
 export interface AnalysisRequest {
@@ -69,8 +71,16 @@ export interface AnalysisResult {
   outcome: Outcome;
   title: string;
   summary: string;
-  /** Migration run against the baseline (schema input as-is, no generated rows). */
-  emptyDb: { ok: boolean; error?: PgErrorInfo };
+  /**
+   * Migration run against the baseline (schema input as-is, no generated rows).
+   * `status` distinguishes a real PostgreSQL rejection ('failed') from a
+   * run that never executed the migration ('not-executed'/'interrupted').
+   */
+  emptyDb: {
+    status: 'passed' | 'failed' | 'not-executed' | 'interrupted' | 'unknown';
+    ok: boolean;
+    error?: PgErrorInfo;
+  };
   /** True when the schema input itself contains data statements. */
   baselineHasData: boolean;
   baselineLabel: string;

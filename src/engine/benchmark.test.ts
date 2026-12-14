@@ -52,11 +52,16 @@ describe('benchmark suite (24 cases)', () => {
         factory,
       );
       expect(r.outcome, `${c.id}: ${r.title} — ${r.summary}`).toBe(c.expectedOutcome);
+      const actualCode = r.counterexample?.migrationError.code ?? r.emptyDb.error?.code;
+      if (c.expectedSqlstate) {
+        // Exact match required — an empty/undefined code never passes.
+        expect(actualCode).toBe(c.expectedSqlstate);
+      } else if (c.expectedOutcome === 'counterexample-found') {
+        expect(actualCode).toBeTruthy();
+      }
       if (c.expectedOutcome === 'counterexample-found') {
         expect(r.finalVerification.ok).toBe(true);
-        if (c.expectedSqlstate) {
-          expect(c.expectedSqlstate).toContain(r.counterexample?.migrationError.code ?? '');
-        }
+        expect(r.counterexample?.failureFingerprint).toBeTruthy();
       }
     }, 180_000);
   }
